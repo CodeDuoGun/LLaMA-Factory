@@ -24,7 +24,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +42,7 @@ if TYPE_CHECKING:
 
 
 DEFAULT_INPUT = PROJECT_ROOT / "medical/data/二期南区/doctor_168_张宗岐"
-DEFAULT_OUTPUT = PROJECT_ROOT / "medical/processed_data/doctor_二期南区_张宗岐"
+DEFAULT_OUTPUT = PROJECT_ROOT / "medical/processed_data/doctor_168_张宗岐"
 PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/zhangzongqi_recordimg_clean.txt"
 MERGE_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/zhangzongqi_record_merge_clean.txt"
 RECORD_RULES_PATH = PROJECT_ROOT / "medical/data_utils/prompts/record_clear.txt"
@@ -85,24 +84,6 @@ STRING_FIELDS = (
     "disposition",
     "see_doc_time",
     "doctor_name",
-    "ai_patient_appeal",
-    "ai_new_medical_history",
-    "ai_old_medical_history",
-    "ai_allergic_history",
-    "ai_personal_history",
-    "ai_family_history",
-    "ai_special_history",
-    "ai_marriage_history",
-    "ai_birth_detail",
-    "ai_diagnosis_illness",
-    "ai_diagnosis_sickness",
-    "ai_diagnosis_disease",
-    "ai_diagnosis_illness_reason",
-    "ai_diagnosis_disease_reason",
-    "ai_diagnosis_sickness_reason",
-    "ai_disease_stage",
-    "ai_disease_course",
-    "ai_treatment_principle",
 )
 LIST_FIELDS = (
     "inspection_report_img",
@@ -111,10 +92,6 @@ LIST_FIELDS = (
     "admin_face_img",
     "ps",
     "im_msg",
-    "ai_etiology",
-    "ai_pathogenesis",
-    "ai_disease_location",
-    "ai_key_symptoms",
 )
 
 
@@ -198,15 +175,20 @@ def clinical_text(value: Any) -> str:
 
 
 def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> dict[str, Any]:
-    """Map one merged visit onto the existing medical_records_ai.jsonl schema."""
+    """Map one merged visit onto the raw medical_records_ai.jsonl schema."""
     record = dict.fromkeys(STRING_FIELDS, "")
     record.update({field: [] for field in LIST_FIELDS})
+    patient_id = int(patient_name) if patient_name.isascii() and patient_name.isdigit() else 0
     record.update(
-        {"user_info_id": None, "patient_id": 0, "patient_height": None, "patient_weight": None, "doctor_id": 0}
+        {"user_info_id": None, "patient_id": patient_id, "patient_height": None, "patient_weight": None, "doctor_id": 0}
     )
-    patient_key = hashlib.sha256(patient_name.encode("utf-8")).hexdigest()[:12]
-    order_sn = f"zhangzongqi_{patient_key}_{visit_order:03d}"
     visit_date = clinical_text(item.get("see_doc_time"))
+    date_match = re.search(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})", visit_date)
+    if date_match:
+        date_key = f"{date_match.group(1)}-{int(date_match.group(2)):02d}-{int(date_match.group(3)):02d}"
+    else:
+        date_key = f"undated-{visit_order:03d}"
+    order_sn = f"{patient_name}_{date_key}"
     record.update(
         {
             "order_sn": order_sn,
@@ -243,7 +225,8 @@ def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> d
 def record_belongs_to_pdf(record: dict[str, Any], pdf_path: Path) -> bool:
     """Identify records created from the folder named after a PDF."""
     patient_key = hashlib.sha256(pdf_path.stem.encode("utf-8")).hexdigest()[:12]
-    return str(record.get("order_sn") or "").startswith(f"zhangzongqi_{patient_key}_")
+    order_sn = str(record.get("order_sn") or "")
+    return order_sn.startswith((f"{pdf_path.stem}_", f"zhangzongqi_{patient_key}_"))
 
 
 async def call_model(agent: StructuredAgent[Any], content: Any, retries: int) -> dict[str, Any]:
@@ -373,6 +356,16 @@ async def process_patient(
     if any(not isinstance(item, dict) for item in merged["items"]):
         raise ValueError(f"items 中存在非对象: {patient_dir.name}")
     records = [build_record(item, patient_dir.name, index) for index, item in enumerate(merged["items"], 1)]
+    seen_order_sns: dict[str, int] = {}
+    for record in records:
+        base_order_sn = record["order_sn"]
+        seen_order_sns[base_order_sn] = seen_order_sns.get(base_order_sn, 0) + 1
+        if seen_order_sns[base_order_sn] > 1:
+            order_sn = f"{base_order_sn}_{seen_order_sns[base_order_sn]:03d}"
+            record["order_sn"] = order_sn
+            for index, prescription in enumerate(record["ps"], 1):
+                prescription["order_sn"] = order_sn
+                prescription["prescription_order_id"] = f"{order_sn}_p{index:02d}"
     logger.info(f"患者清洗完成 patient={patient_dir.name} images={len(images)} visits={len(records)}")
     return records
 
@@ -404,6 +397,7 @@ async def run(args: argparse.Namespace) -> int:
         convert_pdfs_to_images,
         discover_pdf_paths,
         read_existing_records,
+        write_records_jsonl,
     )
 
     if args.concurrency < 1 or args.retries < 0 or args.timeout <= 0 or args.dpi < 1:
@@ -429,6 +423,7 @@ async def run(args: argparse.Namespace) -> int:
             logger.info(f"跳过已清洗 PDF count={skipped_count}，如需重跑请指定 --reclean")
         pdf_paths = selected
         if not pdf_paths:
+            write_records_jsonl(target, existing_records)
             logger.info("所选 PDF 均已清洗，无需处理")
             return 0
 
@@ -506,17 +501,8 @@ async def run(args: argparse.Namespace) -> int:
         if not any(record_belongs_to_pdf(record, pdf_path) for pdf_path in pdf_paths)
     ]
     replaced_count = len(existing_records) - len(preserved_records)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=args.output_dir, prefix=".medical_records_", suffix=".jsonl", delete=False
-    ) as stream:
-        temporary = Path(stream.name)
-        for record in preserved_records:
-            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-        for patient_records in results:
-            for record in patient_records:
-                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-    temporary.replace(target)
+    updated_records = preserved_records + [record for patient_records in results for record in patient_records]
+    write_records_jsonl(target, updated_records)
     logger.info(
         f"病历写入完成 path={target} records={sum(map(len, results))} "
         f"replaced_records={replaced_count} preserved_records={len(preserved_records)}"
