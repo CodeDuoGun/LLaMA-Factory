@@ -50,12 +50,13 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 from langchain.agents.structured_output import StructuredOutputError
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from medical.data_utils.structured_agent import (
     AgentModelConfig,
     StructuredAgent,
     model_json_schema,
+    response_text,
 )
 from medical.utils.log import logger
 from medical.data_utils.medical_record_formatters import (
@@ -137,6 +138,7 @@ TONGUE_FACE_IMAGE_CATEGORIES = ("舌", "面", "患处")
 # Batches are dispatched concurrently up to OCR_BATCH_CONCURRENCY.
 MAX_VLM_IMAGES_PER_REQUEST = 4
 OCR_BATCH_CONCURRENCY = 3
+TONGUE_FACE_IMAGE_CONCURRENCY = 4
 MAX_CLASSIFICATION_IMAGES_PER_REQUEST = 8
 IMAGE_CLASSIFICATION_BATCH_CONCURRENCY = 2
 CLASSIFICATION_IMAGE_MAX_EDGE = 512
@@ -1141,6 +1143,7 @@ class MedicalRecordAgents:
         self.stage_timeout = stage_timeout
         self.vlm_model = vlm_model
         self.ocr_batch_semaphore = asyncio.Semaphore(OCR_BATCH_CONCURRENCY)
+        self.tongue_face_image_semaphore = asyncio.Semaphore(TONGUE_FACE_IMAGE_CONCURRENCY)
         self.history_agent = self._build_history_agent(text_model)
         self.extract_agent = self._build_extract_agent(text_model)
         self.reviewer_agent = None
@@ -1163,10 +1166,11 @@ class MedicalRecordAgents:
             system_prompt=_load_prompt("inspection_report_analysis_prompt.txt"),
             name="inspection_report_agent",
         )
+        merge_prompt = _load_prompt("tongue_face_text_merge_prompt.txt")
         self.tongue_face_agents = {
-            "舌": StructuredAgent(vlm_model, TongueFeatures, system_prompt=_load_prompt("tongue_analysis_prompt.txt"), name="tongue_agent"),
-            "面": StructuredAgent(vlm_model, FaceFeatures, system_prompt=_load_prompt("face_analysis_prompt.txt"), name="face_agent"),
-            "患处": StructuredAgent(vlm_model, LesionFeatures, system_prompt=_load_prompt("lesions_analysis_prompt.txt"), name="lesions_agent"),
+            "舌": StructuredAgent(vlm_model, TongueFeatures, system_prompt=merge_prompt, name="tongue_merge_agent"),
+            "面": StructuredAgent(vlm_model, FaceFeatures, system_prompt=merge_prompt, name="face_merge_agent"),
+            "患处": StructuredAgent(vlm_model, LesionFeatures, system_prompt=merge_prompt, name="lesions_merge_agent"),
         }
 
     @staticmethod
@@ -1420,7 +1424,7 @@ class MedicalRecordAgents:
         record: dict[str, Any],
         classified_images: dict[str, list[str]],
     ) -> None:
-        """Analyze preclassified tongue, face, and lesion images directly with the VLM."""
+        """Extract each image as text concurrently, then merge each category into its schema."""
         record_id = _text(record.get("order_sn")) or _text(record.get("id")) or "<unknown>"
         counts = {category: len(classified_images.get(category, [])) for category in TONGUE_FACE_IMAGE_CATEGORIES}
         logger.info(
@@ -1428,75 +1432,123 @@ class MedicalRecordAgents:
         )
 
         category_configs = {
-            "舌": ("tongue", TongueFeatures, "tongue_analysis_prompt.txt"),
-            "面": ("face", FaceFeatures, "face_analysis_prompt.txt"),
-            "患处": ("lesions", LesionFeatures, "lesions_analysis_prompt.txt"),
+            "舌": ("tongue", TongueFeatures, "tongue_image_text_prompt.txt"),
+            "面": ("face", FaceFeatures, "face_image_text_prompt.txt"),
+            "患处": ("lesions", LesionFeatures, "lesions_image_text_prompt.txt"),
         }
         output: dict[str, Any] = {"tongue": {}, "face": {}, "lesions": {}}
+        merge_prompt = _load_prompt("tongue_face_text_merge_prompt.txt")
 
-        async def analyze_category(category: str, category_images: list[str]) -> tuple[str, dict[str, Any]]:
+        async def invoke_with_waiting(request: Any, category: str, phase: str, image_index: int | None = None) -> Any:
             started = time.monotonic()
-            field, schema, prompt_file = category_configs[category]
-            prompt = _load_prompt(prompt_file)
-            agent = self.tongue_face_agents[category]
+
+            async def log_waiting() -> None:
+                while True:
+                    await asyncio.sleep(15)
+                    logger.warning(
+                        f"[TONGUE_FACE WAITING] record={record_id} category={category} phase={phase} "
+                        f"image_index={image_index} model_elapsed={time.monotonic() - started:.1f}s"
+                    )
+
+            heartbeat = asyncio.create_task(log_waiting())
+            try:
+                return await request
+            finally:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+
+        async def extract_image(category: str, image_index: int, image: str) -> tuple[str, int, str]:
+            _, _, prompt_file = category_configs[category]
+            started = time.monotonic()
             logger.info(
-                f"[TONGUE_FACE START] record={record_id} category={category} images={len(category_images)} "
-                f"remote_images={sum(image.startswith(('http://', 'https://')) for image in category_images)} "
-                f"model={getattr(self.vlm_model, 'model_name', '<unknown>')}"
+                f"[TONGUE_FACE IMAGE START] record={record_id} category={category} image_index={image_index} "
+                f"remote_image={image.startswith(('http://', 'https://'))}"
             )
             try:
-                prepare_started = time.monotonic()
-                message = _multimodal_message(
-                    f"请仅分析这些{category}图片的可见特征。", category_images, self.input_dir
-                )
-                logger.info(
-                    f"[TONGUE_FACE REQUEST] record={record_id} category={category} "
-                    f"prepare_elapsed={time.monotonic() - prepare_started:.1f}s "
-                    f"total_elapsed={time.monotonic() - started:.1f}s"
-                )
-
-                async def log_waiting() -> None:
-                    while True:
-                        await asyncio.sleep(15)
-                        logger.warning(
-                            f"[TONGUE_FACE WAITING] record={record_id} category={category} "
-                            f"model_elapsed={time.monotonic() - model_started:.1f}s"
-                        )
-
-                model_started = time.monotonic()
-                heartbeat = asyncio.create_task(log_waiting())
-                # logger.debug(prompt)
-                try:
-                    result = await _invoke_structured_agent(
-                        agent,
-                        message,
-                        schema,
-                        reviewer_agent=self.reviewer_agent,
-                        agent_name=f"{field}_agent",
-                        system_prompt=prompt,
+                async with self.tongue_face_image_semaphore:
+                    response = await invoke_with_waiting(
+                        self.vlm_model.ainvoke(
+                            [
+                                SystemMessage(content=_load_prompt(prompt_file)),
+                                _multimodal_message(f"请描述第 {image_index} 张{category}图片。", [image], self.input_dir),
+                            ]
+                        ),
+                        category,
+                        "image",
+                        image_index,
                     )
-                finally:
-                    heartbeat.cancel()
-                    await asyncio.gather(heartbeat, return_exceptions=True)
+                observation = response_text(response)
+                if not observation:
+                    raise ValueError(f"{category}图片 {image_index} 未返回文本解析内容")
                 logger.info(
-                    f"[TONGUE_FACE END] record={record_id} category={category} "
-                    f"model_elapsed={time.monotonic() - model_started:.1f}s "
-                    f"total_elapsed={time.monotonic() - started:.1f}s"
+                    f"[TONGUE_FACE IMAGE END] record={record_id} category={category} image_index={image_index} "
+                    f"elapsed={time.monotonic() - started:.1f}s text_chars={len(observation)}"
                 )
-                return field, _model_dump(result)
+                return category, image_index, observation
             except Exception as exc:
                 logger.exception(
-                    f"[TONGUE_FACE ERROR] record={record_id} category={category} "
+                    f"[TONGUE_FACE IMAGE ERROR] record={record_id} category={category} image_index={image_index} "
                     f"elapsed={time.monotonic() - started:.1f}s error={type(exc).__name__}: {exc}"
                 )
                 raise
 
-        tasks = [
-            analyze_category(category, classified_images.get(category, []))
-            for category in TONGUE_FACE_IMAGE_CATEGORIES
-            if classified_images.get(category)
-        ]
-        for field, result in await asyncio.gather(*tasks):
+        observations = await asyncio.gather(
+            *(
+                extract_image(category, index, image)
+                for category in TONGUE_FACE_IMAGE_CATEGORIES
+                for index, image in enumerate(classified_images.get(category, []), 1)
+            )
+        )
+        observations_by_category: dict[str, list[dict[str, Any]]] = {
+            category: [] for category in TONGUE_FACE_IMAGE_CATEGORIES
+        }
+        for category, image_index, observation in observations:
+            observations_by_category[category].append({"image_index": image_index, "text": observation})
+
+        async def merge_category(category: str) -> tuple[str, dict[str, Any]]:
+            field, schema, _ = category_configs[category]
+            started = time.monotonic()
+            logger.info(
+                f"[TONGUE_FACE MERGE START] record={record_id} category={category} "
+                f"observations={len(observations_by_category[category])}"
+            )
+            try:
+                result = await invoke_with_waiting(
+                    _invoke_structured_agent(
+                        self.tongue_face_agents[category],
+                        HumanMessage(
+                            content=json.dumps(
+                                {"category": category, "observations": observations_by_category[category]},
+                                ensure_ascii=False,
+                            )
+                        ),
+                        schema,
+                        reviewer_agent=self.reviewer_agent,
+                        agent_name=f"{field}_merge_agent",
+                        system_prompt=merge_prompt,
+                    ),
+                    category,
+                    "merge",
+                )
+                logger.info(
+                    f"[TONGUE_FACE MERGE END] record={record_id} category={category} "
+                    f"elapsed={time.monotonic() - started:.1f}s"
+                )
+                return field, _model_dump(result)
+            except Exception as exc:
+                logger.exception(
+                    f"[TONGUE_FACE MERGE ERROR] record={record_id} category={category} "
+                    f"elapsed={time.monotonic() - started:.1f}s error={type(exc).__name__}: {exc}"
+                )
+                raise
+
+        for field, result in await asyncio.gather(
+            *(
+                merge_category(category)
+                for category in TONGUE_FACE_IMAGE_CATEGORIES
+                if observations_by_category[category]
+            )
+        ):
             output[field] = result
         record["ai_tongue_face_img"] = output
 
@@ -1891,10 +1943,11 @@ def select_reprocess_records(
 
     index = 0
     if include_failures:
-        for path in sorted(output_dir.rglob(FAILURE_FILE_NAME)):
-            for record in _iter_jsonl_records(path):
-                index += 1
-                maybe_add(record, index)
+        for failure_name in (FAILURE_FILE_NAME, _stage_output_file_name(None, failure=True)):
+            for path in sorted(output_dir.rglob(failure_name)):
+                for record in _iter_jsonl_records(path):
+                    index += 1
+                    maybe_add(record, index)
 
     if include_missing_histories:
         for path in sorted(output_dir.rglob(DOCTOR_RECORD_FILE_NAME)):

@@ -119,7 +119,7 @@ class VisitItem(BaseModel):
 
     patient_name: str = ""
     patient_sex: str = ""
-    is_first: str = ""
+    is_first: str = Field(default="", description="仅填写初诊或复诊；无法判断时留空")
     see_doc_time: str = ""
     patient_age: str = ""
     patient_appeal: str = ""
@@ -174,6 +174,12 @@ def clinical_text(value: Any) -> str:
     return ""
 
 
+def normalize_is_first(value: Any) -> str:
+    """Return the supported Chinese visit labels, or an empty string if unknown."""
+    text = clinical_text(value)
+    return {"初诊": "初诊", "复诊": "复诊", "1": "初诊", "0": "复诊"}.get(text, "")
+
+
 def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> dict[str, Any]:
     """Map one merged visit onto the raw medical_records_ai.jsonl schema."""
     record = dict.fromkeys(STRING_FIELDS, "")
@@ -206,6 +212,8 @@ def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> d
             continue
         if field == "marriage_history":
             record["is_marriage_history"] = clinical_text(item.get(field))
+        elif field == "is_first":
+            record[field] = normalize_is_first(item.get(field))
         elif field == "patient_name":
             record[field] = clinical_text(item.get(field)) or patient_name
         else:
