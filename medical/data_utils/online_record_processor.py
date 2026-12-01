@@ -170,8 +170,14 @@ EXAMINATION_REPORT_TYPES = {
     "CT诊断报告",
     "影像检查报告",
     "病理报告",
-    "其他检查报告",
     "诊断书/诊断证明",
+    "检验报告"
+    "超声报告"
+    "内镜报告"
+    "功能检查报告(心电图、动态心电图、眼底)"
+    "门诊病历"
+    "住院病历"
+
 }
 DISCHARGE_REPORT_TYPES = {"住院/出院报告"}
 OUTPATIENT_RECORD_TYPES = {"门诊病历"}
