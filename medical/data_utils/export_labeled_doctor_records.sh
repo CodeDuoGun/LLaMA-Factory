@@ -17,9 +17,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/medical/processed_data}"
+OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/medical/labeled_data}"
 CONDA_BIN="${CONDA_BIN:-$(command -v conda || true)}"
-CONDA_ENV="${CONDA_ENV:-llamafactory}"
+CONDA_ENV="${CONDA_ENV:-llama_factory}"
 AGENT_SCRIPT="${SCRIPT_DIR}/online_record_processor.py"
 
 usage() {

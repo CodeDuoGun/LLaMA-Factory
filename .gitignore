@@ -196,3 +196,7 @@ data/medical_consult_sharegpt.json
 data/wuweiping_prescription_sft_dataset.json
 !medical/data_utils/prompts/
 medical/eval_data
+
+medical/labeled_data/
+medical/skills/*
+tests/*
