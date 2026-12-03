@@ -490,3 +490,12 @@ PYTHONPATH=. WANDB_DISABLED=true pytest -q --import-mode=importlib \
 
 数据库连通性测试会访问实际数据库，应在确认当前环境的 `DATABASE_URL` 指向测试库后再单独运行
 `medical/data_utils/test_db.py`。
+
+## 患者病历采样样本脚本
+```bash
+python medical/data_utils/sample_patient_diagnosis_records.py \
+  --input medical/processed_data/doctor_二期总院_刘根尚/medical_records_ai.jsonl \
+  --output medical/processed_data/doctor_二期总院_刘根尚/sample_2000.jsonl \
+  --n 2000 \
+  --records-per-patient 4
+```

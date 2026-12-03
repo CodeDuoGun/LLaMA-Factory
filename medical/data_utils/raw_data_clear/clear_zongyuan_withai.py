@@ -33,6 +33,7 @@ if __package__ in (None, ""):
 
 PROMPT_PATH = PROJECT_ROOT / "medical/prompts/zongyuan_cleaner.txt"
 EXTRACTION_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/extract_prompt.txt"
+LIU_GENSHANG_EXTRACTION_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/liugenshang_extract_prompt.txt"
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 LIU_GENSHANG_DOCTOR_NAME = "刘根尚"
 LIU_GENSHANG_DOCTOR_ID = "820"
@@ -75,13 +76,14 @@ def load_system_prompt() -> str:
     return prompt
 
 
-def load_extraction_prompt() -> str:
+def load_extraction_prompt(is_liu_genshang: bool = False) -> str:
     """Load the clinical extraction prompt from the project-local file."""
-    if not EXTRACTION_PROMPT_PATH.is_file():
-        raise FileNotFoundError(f"临床信息抽取提示词文件不存在：{EXTRACTION_PROMPT_PATH}")
-    prompt = EXTRACTION_PROMPT_PATH.read_text(encoding="utf-8").strip()
+    prompt_path = LIU_GENSHANG_EXTRACTION_PROMPT_PATH if is_liu_genshang else EXTRACTION_PROMPT_PATH
+    if not prompt_path.is_file():
+        raise FileNotFoundError(f"临床信息抽取提示词文件不存在：{prompt_path}")
+    prompt = prompt_path.read_text(encoding="utf-8").strip()
     if not prompt:
-        raise ValueError(f"临床信息抽取提示词文件为空：{EXTRACTION_PROMPT_PATH}")
+        raise ValueError(f"临床信息抽取提示词文件为空：{prompt_path}")
     return prompt
 
 
@@ -682,14 +684,17 @@ async def clean_file(args: argparse.Namespace) -> int:
         output_mode=StructuredOutputMode.JSON_OBJECT,
         validation_retries=1,
     )
-    extraction_agent = StructuredAgent.from_config(
-        config,
-        ClinicalExtractionResult,
-        system_prompt=load_extraction_prompt(),
-        name="zongyuan_clinical_extractor",
-        output_mode=StructuredOutputMode.JSON_OBJECT,
-        validation_retries=1,
-    )
+    extraction_agents = {
+        is_liu_genshang: StructuredAgent.from_config(
+            config,
+            ClinicalExtractionResult,
+            system_prompt=load_extraction_prompt(is_liu_genshang),
+            name="zongyuan_clinical_extractor",
+            output_mode=StructuredOutputMode.JSON_OBJECT,
+            validation_retries=1,
+        )
+        for is_liu_genshang in {_is_liu_genshang(records[line_number]) for line_number in line_numbers}
+    }
 
     attempted = 0
     successful_line_numbers: set[int] = set()
@@ -703,7 +708,7 @@ async def clean_file(args: argparse.Namespace) -> int:
                     records[line_number],
                     previous_contexts.get(line_number),
                     agent,
-                    extraction_agent,
+                    extraction_agents[_is_liu_genshang(records[line_number])],
                     HumanMessage,
                 )
                 for line_number in batch_line_numbers
@@ -778,9 +783,10 @@ if __name__ == "__main__":
    medical/processed_data/doctor_二期总院_钱彦方/medical_records_ai.jsonl 
     # 批量跑
     PYTHONPATH=. python medical/data_utils/raw_data_clear/clear_zongyuan_withai.py \
-  --input "medical/processed_data/doctor_二期总院_刘根尚/medical_records_ai.jsonl" \
-  --limit 10000 \
-  --batchsize 6
+  --input medical/processed_data/doctor_二期总院_刘根尚/medical_records_ai.jsonl \
+  --limit 100 \
+  --batchsize 6 \
+  --reclean 
 
     # 重新跑失败记录
     PYTHONPATH=. python medical/data_utils/raw_data_clear/clear_zongyuan_withai.py \
