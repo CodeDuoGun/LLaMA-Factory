@@ -37,7 +37,6 @@ LIU_GENSHANG_EXTRACTION_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 LIU_GENSHANG_DOCTOR_NAME = "刘根尚"
 LIU_GENSHANG_DOCTOR_ID = "820"
-LIU_GENSHANG_START_TIME_CUTOFF = datetime(2026, 2, 1)
 CLEANER_OUTPUT_FIELDS = (
     "patient_appeal",
     "new_medical_history",
@@ -597,23 +596,10 @@ async def clean_file(args: argparse.Namespace) -> int:
             raise ValueError(f"第 {line_number} 行必须是 JSON 对象；原文件未覆盖")
         records[line_number] = record
 
-    eligible_records: dict[int, dict[str, Any]] = {}
-    skipped_start_time_count = 0
-    for line_number, record in records.items():
-        start_time = _parse_datetime(record.get("start_time")) if _is_liu_genshang(record) else None
-        if start_time is not None and start_time.date() < LIU_GENSHANG_START_TIME_CUTOFF.date():
-            skipped_start_time_count += 1
-            print(
-                f"[跳过] 第 {line_number} 行：刘根尚医生 start_time={_text(record.get('start_time'))} "
-                "早于 2026-02-01"
-            )
-            continue
-        eligible_records[line_number] = record
-
     skip_ai_fields = not args.reclean
     line_numbers = []
     skipped_ai_count = 0
-    for line_number, record in eligible_records.items():
+    for line_number, record in records.items():
         ai_fields = get_ai_fields(record) if skip_ai_fields else []
         if ai_fields:
             skipped_ai_count += 1
@@ -631,7 +617,7 @@ async def clean_file(args: argparse.Namespace) -> int:
         for line_number in skipped_limit_lines:
             print(f"[跳过] 第 {line_number} 行：超出 --limit {args.limit} 条处理上限")
         line_numbers = line_numbers[: args.limit]
-    previous_contexts = build_previous_visit_contexts(eligible_records)
+    previous_contexts = build_previous_visit_contexts(records)
 
     target_lines: list[str] = []
     target_records: dict[int, dict[str, Any]] = {}
@@ -652,7 +638,6 @@ async def clean_file(args: argparse.Namespace) -> int:
 
     print(
         f"记录 {len(records)} 条，因已有 ai_* 字段跳过 {skipped_ai_count} 条，"
-        f"因刘根尚医生 start_time 早于 2026-02-01 跳过 {skipped_start_time_count} 条，"
         f"因 --limit 上限跳过 {skipped_limit_count} 条，"
         f"本次计划处理 {len(line_numbers)} 条"
     )
@@ -784,9 +769,9 @@ if __name__ == "__main__":
     # 批量跑
     PYTHONPATH=. python medical/data_utils/raw_data_clear/clear_zongyuan_withai.py \
   --input medical/processed_data/doctor_二期总院_刘根尚/medical_records_ai.jsonl \
-  --limit 100 \
-  --batchsize 6 \
-  --reclean 
+  --limit 10000 \
+  --batchsize 6
+
 
     # 重新跑失败记录
     PYTHONPATH=. python medical/data_utils/raw_data_clear/clear_zongyuan_withai.py \

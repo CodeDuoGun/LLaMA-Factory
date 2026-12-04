@@ -77,6 +77,9 @@ COMPOUND_DRUGS = {
     "炒苍白术": ("炒苍术", "炒白术"),
 }
 HEALTH_PRODUCT_DRUGS = frozenset({"参一胶囊", "益肺清化膏", "芪珍胶囊"})
+HERBAL_PRESCRIPTION_TYPES = frozenset(
+    {"饮片", "颗粒", "膏方", "粉剂", "水丸", "蜜丸", "水蜜丸", "小蜜丸", "浓缩丸", "糊丸", "机丸"}
+)
 CHINESE_NUMERAL_TRANSLATION = str.maketrans(
     "壹贰貳叁參肆伍陆陸柒捌玖拾佰仟萬億〇",
     "一二二三三四五六六七八九十百千万亿零",
@@ -320,6 +323,20 @@ def normalize_drug_num(value: Any, *, compound: bool = False) -> str:
     return amount
 
 
+def fill_missing_herbal_units(record: dict[str, Any]) -> dict[str, Any]:
+    """Default missing herbal drug units to grams without changing other fields."""
+    for prescription in record.get("ps") or []:
+        if prescription.get("drug_process_name") not in HERBAL_PRESCRIPTION_TYPES:
+            continue
+        items = prescription.get("prescription_items")
+        if not isinstance(items, dict) or not isinstance(items.get("drugList"), list):
+            continue
+        for drug in items["drugList"]:
+            if isinstance(drug, dict) and not str(drug.get("unit_name") or "").strip():
+                drug["unit_name"] = "g"
+    return record
+
+
 def postprocess_prescriptions(record: dict[str, Any]) -> dict[str, Any]:
     """Expand compound drug names and normalize prescription metadata."""
     for prescription in record.get("ps") or []:
@@ -341,7 +358,7 @@ def postprocess_prescriptions(record: dict[str, Any]) -> dict[str, Any]:
             else:
                 drugs.append({**drug, "drug_num": amount})
         items["drugList"] = drugs
-    return record
+    return fill_missing_herbal_units(record)
 
 
 def make_record(item: dict[str, Any], source_pdf: Path, visit_order: int, doctor_name: str) -> dict[str, Any]:
@@ -491,11 +508,25 @@ async def run(args: argparse.Namespace) -> int:
     if extraction_failures:
         for image_path, error in extraction_failures:
             logger.error(f"单图解析失败 image={image_path.name}: {type(error).__name__}: {error}")
-        logger.error(f"单图解析失败 images={len(extraction_failures)}/{len(all_images)}，未生成最终 JSONL")
+    failed_images = {image_path for image_path, _ in extraction_failures}
+    merge_inputs = {
+        pdf_path: pdf_images
+        for pdf_path, pdf_images in images_by_pdf.items()
+        if not any(image_path in failed_images for image_path in pdf_images)
+    }
+    skipped_image_pdfs = len(images_by_pdf) - len(merge_inputs)
+    if skipped_image_pdfs:
+        logger.error(f"单图解析失败 images={len(failed_images)}/{len(all_images)}，跳过 {skipped_image_pdfs} 个 PDF")
+    if not merge_inputs:
+        logger.error("没有可合并的 PDF，未更新最终 JSONL")
         return 1
 
-    extracted_by_path = dict(zip(all_images, extraction_results))
-    logger.info("单图提取全部完成，开始按 PDF 分组生成时间窗口病史及处方")
+    extracted_by_path = {
+        image_path: result
+        for image_path, result in zip(all_images, extraction_results)
+        if image_path not in failed_images
+    }
+    logger.info("单图提取结束，开始按 PDF 分组生成时间窗口病史及处方")
 
     async def merge_pdf(pdf_path: Path, pdf_images: list[Path]) -> list[dict[str, Any]]:
         extracted = [extracted_by_path[image_path] for image_path in pdf_images]
@@ -522,9 +553,9 @@ async def run(args: argparse.Namespace) -> int:
         logger.info(f"PDF 病史结构化完成 pdf={pdf_path.name} images={len(pdf_images)} visits={len(records)}")
         return records
 
-    pdf_paths = list(images_by_pdf)
+    pdf_paths = list(merge_inputs)
     merge_results = await asyncio.gather(
-        *(merge_pdf(pdf_path, images_by_pdf[pdf_path]) for pdf_path in pdf_paths),
+        *(merge_pdf(pdf_path, merge_inputs[pdf_path]) for pdf_path in pdf_paths),
         return_exceptions=True,
     )
     merge_failures = [
@@ -533,27 +564,35 @@ async def run(args: argparse.Namespace) -> int:
     if merge_failures:
         for pdf_path, error in merge_failures:
             logger.error(f"病史合并失败 pdf={pdf_path.name}: {type(error).__name__}: {error}")
-        logger.error(f"病史合并失败 pdfs={len(merge_failures)}/{len(pdf_paths)}，未覆盖最终 JSONL")
+    successful_merges = [
+        (pdf_path, result)
+        for pdf_path, result in zip(pdf_paths, merge_results)
+        if not isinstance(result, Exception)
+    ]
+    if not successful_merges:
+        logger.error("没有成功合并的 PDF，未更新最终 JSONL")
         return 1
 
+    successful_pdf_paths = [pdf_path for pdf_path, _ in successful_merges]
     replaced_record_count = sum(
         1
         for record in existing_records
-        if any(record_belongs_to_pdf(record, pdf_path) for pdf_path in pdf_paths)
+        if any(record_belongs_to_pdf(record, pdf_path) for pdf_path in successful_pdf_paths)
     )
     preserved_records = [
         record
         for record in existing_records
-        if not any(record_belongs_to_pdf(record, pdf_path) for pdf_path in pdf_paths)
+        if not any(record_belongs_to_pdf(record, pdf_path) for pdf_path in successful_pdf_paths)
     ]
-    updated_records = preserved_records + [record for pdf_records in merge_results for record in pdf_records]
+    updated_records = preserved_records + [record for _, pdf_records in successful_merges for record in pdf_records]
     write_records_jsonl(target, updated_records)
-    record_count = sum(len(records) for records in merge_results)
+    record_count = sum(len(records) for _, records in successful_merges)
     logger.info(
-        f"病历写入完成 path={target} pdfs={len(pdf_paths)} records={record_count} "
-        f"replaced_records={replaced_record_count} preserved_records={len(preserved_records)}"
+        f"病历写入完成 path={target} pdfs={len(successful_merges)} records={record_count} "
+        f"replaced_records={replaced_record_count} preserved_records={len(preserved_records)} "
+        f"skipped_image_pdfs={skipped_image_pdfs} failed_merge_pdfs={len(merge_failures)}"
     )
-    return 0
+    return 1 if skipped_image_pdfs or merge_failures else 0
 
 
 def main() -> None:

@@ -15,6 +15,7 @@
 """AI 病例标注记录的数据表、批量写入和检索服务."""
 
 import json
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
@@ -60,6 +61,7 @@ DEFAULT_AI_OPERATOR = "AI"
 DEFAULT_HUMAN_OPERATOR = "HUMAN"
 DEFAULT_AI_PROCESSING_VERSION = "2026-07-28"
 DEFAULT_STATUS = "unprocessed"
+PROTECTED_IMPORT_STATUSES = frozenset({"labeld", "labeled", "initial_labeled"})
 
 NAME_USE_LIMIT_ID_MAPPING = {
     "饮片": 1,
@@ -198,7 +200,7 @@ def _datetime_second_precision_type() -> DateTime:
 
 
 def _datetime_at_second_precision(value: Any) -> datetime | None:
-    """Convert a JSON datetime to a datetime value with fractional seconds removed."""
+    """Normalize partial ISO dates; leave invalid dates unset with a warning."""
     if value is None:
         return None
     if isinstance(value, datetime):
@@ -206,10 +208,16 @@ def _datetime_at_second_precision(value: Any) -> datetime | None:
     text_value = str(value).strip()
     if not text_value:
         return None
+    normalized = text_value
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}", normalized):
+        normalized += "-01"
+    elif re.fullmatch(r"[0-9]{4}", normalized):
+        normalized += "-01-01"
     try:
-        parsed = datetime.fromisoformat(text_value.replace("Z", "+00:00"))
-    except ValueError as error:
-        raise ValueError(f"无法解析 created_at 日期时间: {text_value!r}") from error
+        parsed = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+    except ValueError:
+        logger.warning(f"无法解析 created_at 日期时间: {text_value!r}，按 NULL 导入")
+        return None
     return parsed.replace(microsecond=0)
 
 
@@ -669,7 +677,7 @@ class AIMedicalRecordRepository:
     ) -> int:
         """分批写入病历；order_sn 已存在时更新该记录，否则插入新记录。
 
-        若已存在记录的 operator == "HUMAN" 且 status == "labeled"，则跳过该记录的更新.
+        已有或待导入记录处于标注状态时，不更新或插入该记录。
         """
         total = 0
         available_columns = self._available_column_names()
@@ -691,13 +699,13 @@ class AIMedicalRecordRepository:
                 skip_order_sns = {
                     rec["order_sn"]
                     for rec in existing_records
-                    if rec.get("operator") == "HUMAN" and rec.get("status") == "labeled"
+                    if rec.get("status") in PROTECTED_IMPORT_STATUSES
                 }
             else:
                 skip_order_sns = set()
             for row in rows:
-                if row["order_sn"] in skip_order_sns:
-                    print(f"[SKIP] order_sns: {row['order_sn']}")
+                if row["order_sn"] in skip_order_sns or row.get("status") in PROTECTED_IMPORT_STATUSES:
+                    print(f"[SKIP] order_sn={row['order_sn']}：已标注状态，不更新或插入")
                     continue
 
                 # 针对类型与数据库不一致字段修正

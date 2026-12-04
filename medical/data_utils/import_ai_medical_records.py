@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     import_parser = subparsers.add_parser(
         "import",
-        help="创建表并批量写入 JSONL，order_sn 已存在则更新，否则插入",
+        help="创建表并批量写入 JSONL，跳过已标注状态的记录，其余按 order_sn 更新或插入",
     )
     import_parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     import_parser.add_argument("--batch-size", type=int, default=100)
@@ -116,12 +116,12 @@ def main() -> None:
     args = build_parser().parse_args()
     """
 PYTHONPATH=. python -m medical.data_utils.import_ai_medical_records import \
-  --input medical/processed_data/doctor_168_张宗岐/medical_records_ai.jsonl \
+  --input medical/processed_data/doctor_677_朴炳奎/medical_records_ai.jsonl \
   --batch-size 100
 # 原始病历写入
     批量写入某医生数据到
 PYTHONPATH=. python -m medical.data_utils.import_ai_medical_records import \
-  --input medical/processed_data/doctor_二期总院_刘根尚/medical_records_ai.jsonl\
+  --input medical/processed_data/doctor_677_朴炳奎/medical_records_ai.jsonl \
   --batch-size 100 \
   --allow-no-ai
     """
@@ -142,7 +142,7 @@ PYTHONPATH=. python -m medical.data_utils.import_ai_medical_records import \
         print(
             f"已写入或更新 {count} 条 AI 病例标注记录；"
             f"跳过 {skipped_count[0]} 条不含 ai_ 字段的记录；"
-            f"order_sn 已存在的记录已更新；数据表: {repository.table.name}"
+            f"已标注状态的记录已跳过；其余 order_sn 已存在的记录已更新；数据表: {repository.table.name}"
         )
     elif args.command == "add-treatment-principle-column":
         if not args.yes:
