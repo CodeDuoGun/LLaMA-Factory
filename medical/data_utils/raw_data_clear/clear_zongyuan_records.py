@@ -38,6 +38,12 @@ from medical.data_utils.raw_data_clear.clear_xiqu_records import normalize_numbe
 
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "medical/processed_data"
 DEFAULT_PHASE2_DATA_DIR = PROJECT_ROOT / "medical/data/二期总院"
+USAGE_TYPE_PATTERN = re.compile(r"(?:^|[,，;；])\s*(代茶饮|代水饮|灌肠|口服|水煎服|外敷|外洗)\s*(?=$|[,，;；])")
+DECOCTING_METHOD_PATTERN = re.compile(
+    r"(?:^|[,，;；])\s*(自煎|制膏|机械煎药\s*[（(]\s*(?:200\s*ml\s*[*×x]\s*2|"
+    r"150\s*ml\s*[*×x]\s*[234]|100\s*ml\s*[*×x]\s*[1-5])\s*[)）])\s*(?=$|[,，;；])",
+    re.IGNORECASE,
+)
 PHASE2_DOCTORS = {"冯春祥", "崔霞", "杨宗艳", "王素梅", "钱彦方", "刘根尚"}
 DOCTOR_ID_BY_NAME = {doctor_name: doctor_id for doctor_id, doctor_name in DOCTORS_MAPPING.items()}
 PHASE2_RECORD_REQUIRED_COLUMNS = (
@@ -335,6 +341,31 @@ def build_drug_item(row: pd.Series) -> OrderedDict[str, Any]:
     )
 
 
+def extract_usage_methods(value: Any) -> tuple[str, str]:
+    """Extract route and cooking method from the header before the drug-list colon."""
+    header = re.split(r"[:：]", clean_cell(value), maxsplit=1)[0]
+    usage_match = USAGE_TYPE_PATTERN.search(header)
+    cooking_match = DECOCTING_METHOD_PATTERN.search(header)
+    cooking = cooking_match.group(1) if cooking_match else ""
+    if cooking.startswith("机械煎药"):
+        cooking = re.sub(r"\s+", "", cooking).replace("(", "（").replace(")", "）")
+        cooking = re.sub(r"ml", "ml", cooking, flags=re.IGNORECASE)
+        cooking = re.sub(r"[×xX]", "*", cooking)
+    return usage_match.group(1) if usage_match else "", cooking
+
+
+def prescription_usage_methods(rows: list[pd.Series]) -> tuple[str, str]:
+    """Require one consistent nonblank instruction per prescription group."""
+    extracted = [extract_usage_methods(row.get("用法")) for row in rows]
+    fields = []
+    for index in range(2):
+        values = {pair[index] for pair in extracted if pair[index]}
+        if len(values) > 1:
+            raise ValueError(f"同一处方存在不同的用法或煎法: {sorted(values)}")
+        fields.append(next(iter(values), ""))
+    return fields[0], fields[1]
+
+
 def build_prescription_item(
     fee_category: str,
     rows: list[pd.Series],
@@ -342,9 +373,11 @@ def build_prescription_item(
     """把同一费用类别下的一组行转换为一个完整处方。"""
     drugs = [build_drug_item(row) for row in rows if clean_cell(row.get("退费标识")) == "否"]
     prescription_order_id = clean_cell(rows[0].get("处方号")) if rows else ""
+    usage_type, decocting_method = prescription_usage_methods(rows)
     return OrderedDict(
         prescription_order_id=prescription_order_id,
-        usage_type=fee_category,
+        usage_type=usage_type,
+        decocting_method=decocting_method,
         drug_process_name="饮片" if fee_category == "中药费" else fee_category,
         doctor_advice="",
         drugs=drugs,
@@ -634,6 +667,27 @@ def should_use_phase2_layout(args: argparse.Namespace) -> bool:
     return doctorname in PHASE2_DOCTORS or (record_file is not None and "二期总院" in str(record_file))
 
 
+def latest_phase2_prescription_file(paths: list[Path]) -> Path:
+    """Select the newest export cutoff, including YYYYMMDD, YYMMDD and MMDD suffixes."""
+    if not paths:
+        raise FileNotFoundError("未找到总院收费明细表")
+    if len(paths) == 1:
+        return paths[0]
+    dated = []
+    for path in paths:
+        match = re.search(r"-(\d{8})-(\d{4}|\d{6}|\d{8})$", path.stem)
+        if not match:
+            raise ValueError(f"收费表日期无法识别，请显式指定文件: {path}")
+        end = match.group(2)
+        end = match.group(1)[:4] + end if len(end) == 4 else "20" + end if len(end) == 6 else end
+        dated.append((datetime.strptime(end, "%Y%m%d"), path))
+    latest = max(date for date, _ in dated)
+    matches = [path for date, path in dated if date == latest]
+    if len(matches) != 1:
+        raise ValueError(f"相同截止日期有多份收费明细表，请显式指定: {matches}")
+    return matches[0]
+
+
 def resolve_phase2_paths(args: argparse.Namespace) -> tuple[str, Path, Path, Path]:
     """定位二期总院医生的门诊病历、收费明细和 JSONL 输出路径。"""
     doctorname = clean_cell(args.doctorname)
@@ -645,6 +699,8 @@ def resolve_phase2_paths(args: argparse.Namespace) -> tuple[str, Path, Path, Pat
         matches = sorted(
             path for path in source_dir.glob(pattern) if path.is_file() and not path.name.startswith("~$")
         )
+        if label == "门诊收费明细" and matches:
+            return latest_phase2_prescription_file(matches)
         if len(matches) != 1:
             if not matches:
                 raise FileNotFoundError(f"{source_dir} 下未找到{doctorname}的{label}文件（{pattern}）")
@@ -691,7 +747,7 @@ def discover_phase2_doctor_files(source_dir: Path) -> list[tuple[str, Path, Path
     for doctor_name, files in sorted(files_by_doctor.items()):
         record_files = files["record"]
         prescription_files = files["prescription"]
-        if len(record_files) != 1 or len(prescription_files) != 1:
+        if len(record_files) != 1 or not prescription_files:
             details = []
             if not record_files:
                 details.append("缺少门诊病历表")
@@ -703,7 +759,7 @@ def discover_phase2_doctor_files(source_dir: Path) -> list[tuple[str, Path, Path
                 details.append("门诊收费明细表有多个: " + ", ".join(path.name for path in prescription_files))
             incomplete.append(f"{doctor_name}（{'；'.join(details)}）")
             continue
-        doctor_files.append((doctor_name, record_files[0], prescription_files[0]))
+        doctor_files.append((doctor_name, record_files[0], latest_phase2_prescription_file(prescription_files)))
 
     if incomplete:
         raise ValueError("二期总院医生文件未能一一配对：" + "；".join(incomplete))
@@ -904,6 +960,7 @@ def phase2_build_prescriptions(rows: pd.DataFrame) -> list[OrderedDict[str, Any]
             continue
         prescription_order_id = "" if str(rx_group_id).startswith("__row_") else clean_cell(rx_group_id)
         usage_desc, use_limit = phase2_build_usage_fields(prescription_rows)
+        usage_type, decocting_method = prescription_usage_methods(prescription_rows)
         advice_values = list(
             OrderedDict.fromkeys(
                 clean_cell(row.get("医嘱备注"))
@@ -916,7 +973,8 @@ def phase2_build_prescriptions(rows: pd.DataFrame) -> list[OrderedDict[str, Any]
                 id=None,
                 prescription_order_id=prescription_order_id,
                 order_sn=prescription_order_id,
-                usage_type="",
+                usage_type=usage_type,
+                decocting_method=decocting_method,
                 drug_process_name=phase2_prescription_type(prescription_rows),
                 use_limit=use_limit,
                 doctor_advice="；".join(advice_values),
@@ -1070,6 +1128,19 @@ def write_jsonl_output(records: list[dict[str, Any]], output_path: Path) -> None
             temp_path.unlink()
 
 
+def prepare_phase2_prescription_data(prescription_df: pd.DataFrame) -> pd.DataFrame:
+    """Apply the original encounter, refund, category and settlement-date rules."""
+    prescription_df = prescription_df.copy()
+    prescription_df["_join_id"] = prescription_df["就诊ID"].map(normalize_id)
+    prescription_df["_settlement_date"] = normalize_date_series(prescription_df["结算时间"])
+    return prescription_df[
+        prescription_df["_join_id"].ne("")
+        & prescription_df["退费标识"].map(clean_cell).ne("是")
+        & prescription_df["费用类别"].map(clean_cell).isin(PHASE2_MEDICAL_CATEGORIES)
+        & prescription_df["医院项目名称"].map(clean_cell).ne("")
+    ].copy()
+
+
 def process_phase2_records(args: argparse.Namespace) -> Path:
     """处理二期总院新格式病历表和门诊收费明细。"""
     if args.batchsize < 1:
@@ -1088,14 +1159,7 @@ def process_phase2_records(args: argparse.Namespace) -> Path:
     prescription_df = read_phase2_excel_all_sheets(prescription_file)
     require_columns(prescription_df, PHASE2_PRESCRIPTION_REQUIRED_COLUMNS, prescription_file)
     before_prescriptions = len(prescription_df)
-    prescription_df["_join_id"] = prescription_df["就诊ID"].map(normalize_id)
-    prescription_df["_settlement_date"] = normalize_date_series(prescription_df["结算时间"])
-    prescription_df = prescription_df[
-        prescription_df["_join_id"].ne("")
-        & prescription_df["退费标识"].map(clean_cell).ne("是")
-        & prescription_df["费用类别"].map(clean_cell).isin(PHASE2_MEDICAL_CATEGORIES)
-        & prescription_df["医院项目名称"].map(clean_cell).ne("")
-    ].copy()
+    prescription_df = prepare_phase2_prescription_data(prescription_df)
     record_df["_join_id"] = record_df["就诊ID"].map(normalize_id)
     record_df = record_df[record_df["_join_id"].ne("")].copy()
     valid_visit_ids = set(record_df["_join_id"])

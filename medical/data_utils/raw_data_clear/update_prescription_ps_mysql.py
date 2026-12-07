@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Update only ps for existing West District records matched by three exact identifiers."""
+"""按医生、患者和订单精确匹配，仅同步西区或总院病历的 ps 到 MySQL。"""
 
 from __future__ import annotations
 
@@ -29,15 +29,35 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 DEFAULT_PROCESSED = PROJECT_ROOT / "medical/processed_data"
-DEFAULT_SOURCE = PROJECT_ROOT / "medical/data/二期西区"
+SOURCE_DIRS = {
+    "xiqu": PROJECT_ROOT / "medical/data/二期西区",
+    "zongyuan": PROJECT_ROOT / "medical/data/二期总院",
+}
+REGION_NAMES = {"xiqu": "西区", "zongyuan": "总院"}
 TABLE_NAME = "mlops_annotation_medical_record"
 
 
-def discover_files(processed_dir: Path, source_dir: Path, doctor_name: str | None = None) -> list[Path]:
-    names = {path.stem.removesuffix(" 病历") for path in source_dir.glob("* 病历.xlsx")}
+def discover_files(
+    processed_dir: Path, source_dir: Path, doctor_name: str | None = None, *, region: str = "xiqu"
+) -> list[Path]:
+    region_name = REGION_NAMES[region]
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"{region_name}源表目录不存在: {source_dir}")
+    if region == "zongyuan":
+        names = {
+            path.name.split("-门诊病历-", 1)[0]
+            for path in source_dir.glob("*-门诊病历-*.xlsx")
+            if not path.name.startswith("~$")
+        }
+    else:
+        names = {
+            path.stem.removesuffix(" 病历")
+            for path in source_dir.glob("* 病历.xlsx")
+            if not path.name.startswith("~$")
+        }
     if doctor_name:
         if doctor_name not in names:
-            raise ValueError(f"西区源表中未找到医生: {doctor_name}")
+            raise ValueError(f"{region_name}源表中未找到医生: {doctor_name}")
         names = {doctor_name}
     paths = sorted(
         path
@@ -45,7 +65,7 @@ def discover_files(processed_dir: Path, source_dir: Path, doctor_name: str | Non
         if path.parent.name.rsplit("_", 1)[-1] in names
     )
     if not paths:
-        raise FileNotFoundError(f"未找到西区医生{doctor_name or ''}的 medical_records_ai.jsonl")
+        raise FileNotFoundError(f"未找到{region_name}医生{doctor_name or ''}的 medical_records_ai.jsonl")
     return paths
 
 
@@ -100,9 +120,12 @@ def write_batch(manager: Any, table: Any, batch: list[tuple[tuple[int, int, str]
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--region", choices=tuple(SOURCE_DIRS), default="xiqu", help="院区：xiqu=西区（默认），zongyuan=总院"
+    )
     parser.add_argument("--processed-dir", type=Path, default=DEFAULT_PROCESSED)
-    parser.add_argument("--source-dir", type=Path, default=DEFAULT_SOURCE)
-    parser.add_argument("--doctor-name", help="只预检或更新指定西区医生，例如 李佩文")
+    parser.add_argument("--source-dir", type=Path, help="医生源表目录；默认按 --region 选择二期西区或二期总院")
+    parser.add_argument("--doctor-name", help="只预检或更新指定医生，例如 李佩文、冯春祥")
     parser.add_argument("--table-name", default=TABLE_NAME)
     parser.add_argument(
         "--batchsize",
@@ -119,7 +142,10 @@ def main() -> None:
         parser.error("--batchsize 必须为正数")
     if args.concurrency < 1:
         parser.error("--concurrency 必须为正数")
-    updates = load_updates(discover_files(args.processed_dir, args.source_dir, args.doctor_name))
+    source_dir = args.source_dir or SOURCE_DIRS[args.region]
+    paths = discover_files(args.processed_dir, source_dir, args.doctor_name, region=args.region)
+    print(f"院区: {REGION_NAMES[args.region]}，读取 {len(paths)} 个病历文件")
+    updates = load_updates(paths)
     from medical.data_utils.db_manager import DBManager
 
     manager = DBManager()
@@ -195,6 +221,9 @@ def main() -> None:
 
 if __name__ == "__main__":
     """
-    python medical/data_utils/raw_data_clear/update_xiqu_ps_mysql.py --doctor-name 李方洁 --batchsize 200 --concurrency 4 --yes
+    python medical/data_utils/raw_data_clear/update_prescription_ps_mysql.py --region zongyuan --yes
+    python medical/data_utils/raw_data_clear/update_prescription_ps_mysql.py \
+  --region zongyuan --doctor-name 钱彦方 --batchsize 200 --concurrency 4 --yes
+    python medical/data_utils/raw_data_clear/update_prescription_ps_mysql.py --region xiqu --doctor-name 李方洁 --yes
     """
     main()

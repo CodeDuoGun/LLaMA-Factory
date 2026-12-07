@@ -517,7 +517,7 @@ def build_drug_entry(row: pd.Series) -> dict[str, Any]:
         drug_name=clean_text(row.get("项目名称")),
         drug_num=normalize_number(row.get(drug_num_column)),
         unit_name=clean_text(row.get("单位")),
-        decoction_name=clean_text(row.get("煎法")),
+        decoction_name="",
     )
 
 
@@ -549,6 +549,7 @@ def aggregate_prescriptions(rows: pd.DataFrame, treatment_plan: Any) -> list[dic
                 prescription_order_id="" if str(rx_no).startswith("__row_") else str(rx_no),
                 order_sn="" if str(rx_no).startswith("__row_") else str(rx_no),
                 usage_type=usage,
+                decocting_method=_first_value(group, "煎法"),
                 drug_process_name=drug_process_name,
                 use_limit=build_use_limit(usage_desc),
                 doctor_advice=clean_text(treatment_plan),
