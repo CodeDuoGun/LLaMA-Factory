@@ -111,7 +111,7 @@ class PrescriptionItem(BaseModel):
     use_limit: str = ""
     doctor_advice: str = ""
     usage_desc: str = ""
-    prescription_items: dict[str, list[DrugItem]] = Field(default_factory=lambda: {"drugList": []})
+    prescription_items: dict[str, list[DrugItem]] = Field(default_factory=lambda: {"drugs": []})
 
 
 class VisitItem(BaseModel):

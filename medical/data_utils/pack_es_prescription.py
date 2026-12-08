@@ -120,7 +120,7 @@ def _drug_text(drug: dict[str, Any]) -> str:
 def format_prescription(prescription: dict[str, Any]) -> str:
     usage_type = str(prescription.get("usage_type") or "").strip()
     prescription_items = prescription.get("prescription_items") or {}
-    drug_list = prescription_items.get("drugList") or prescription_items.get("drug_list") or []
+    drug_list = prescription_items.get("drugList") or prescription_items.get("drugs") or []
     drugs = [_drug_text(drug) for drug in drug_list if isinstance(drug, dict)]
     drugs = [drug for drug in drugs if drug]
     if usage_type and drugs:
@@ -251,7 +251,7 @@ def extract_drug_names_from_prescription(value: Any, internal_only: bool = True)
         if internal_only and usage_type and usage_type != "内服":
             return names
         prescription_items = value.get("prescription_items") or {}
-        drug_list = prescription_items.get("drugList") or prescription_items.get("drug_list") or []
+        drug_list = prescription_items.get("drugList") or prescription_items.get("drugs") or []
         for drug in drug_list:
             if isinstance(drug, dict):
                 name = _normalize_drug_name(_drug_name(drug))

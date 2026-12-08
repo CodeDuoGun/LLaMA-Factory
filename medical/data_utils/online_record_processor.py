@@ -679,7 +679,7 @@ def format_prescription_text(prescriptions: Any) -> str:
 
         drugs = []
         prescription_items = prescription.get("prescription_items")
-        drug_list = prescription_items.get("drugList") if isinstance(prescription_items, Mapping) else []
+        drug_list = prescription_items.get("drugList") or prescription_items.get("drugs") if isinstance(prescription_items, Mapping) else []
         for item in drug_list or []:
             if not isinstance(item, Mapping):
                 continue

@@ -32,7 +32,7 @@
       "doctor_advice": "",
       "usage_desc": "",
       "prescription_items": {
-        "drugList": [
+        "drugs": [
           {"drug_name": "", "drug_num": "", "unit_name": ""}
         ]
       }

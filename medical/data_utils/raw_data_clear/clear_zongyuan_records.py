@@ -979,7 +979,7 @@ def phase2_build_prescriptions(rows: pd.DataFrame) -> list[OrderedDict[str, Any]
                 use_limit=use_limit,
                 doctor_advice="；".join(advice_values),
                 usage_desc=usage_desc,
-                prescription_items={"drugList": drugs},
+                prescription_items={"drugs": drugs},
             )
         )
     return prescriptions

@@ -554,7 +554,7 @@ def aggregate_prescriptions(rows: pd.DataFrame, treatment_plan: Any) -> list[dic
                 use_limit=build_use_limit(usage_desc),
                 doctor_advice=clean_text(treatment_plan),
                 usage_desc=usage_desc,
-                prescription_items={"drugList": drugs},
+                prescription_items={"drugs": drugs},
             )
         )
     return result

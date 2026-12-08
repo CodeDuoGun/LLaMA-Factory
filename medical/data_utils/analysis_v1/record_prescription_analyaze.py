@@ -78,7 +78,7 @@ def extract_internal_prescriptions(record: dict[str, Any]) -> list[dict[str, Any
 
         prescription_items = prescription.get("prescription_items") or {}
         drugs = []
-        for drug in prescription_items.get("drugList") or []:
+        for drug in prescription_items.get("drugList") or prescription_items.get("drugs")  or []:
             drugs.append(
                 {
                     "drug_name": _get_drug_name(drug),

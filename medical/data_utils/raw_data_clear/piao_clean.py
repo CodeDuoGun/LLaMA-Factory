@@ -329,9 +329,9 @@ def fill_missing_herbal_units(record: dict[str, Any]) -> dict[str, Any]:
         if prescription.get("drug_process_name") not in HERBAL_PRESCRIPTION_TYPES:
             continue
         items = prescription.get("prescription_items")
-        if not isinstance(items, dict) or not isinstance(items.get("drugList"), list):
+        if not isinstance(items, dict) or not isinstance(items.get("drugs"), list):
             continue
-        for drug in items["drugList"]:
+        for drug in items["drugs"]:
             if isinstance(drug, dict) and not str(drug.get("unit_name") or "").strip():
                 drug["unit_name"] = "g"
     return record
@@ -341,10 +341,10 @@ def postprocess_prescriptions(record: dict[str, Any]) -> dict[str, Any]:
     """Expand compound drug names and normalize prescription metadata."""
     for prescription in record.get("ps") or []:
         items = prescription.get("prescription_items")
-        if not isinstance(items, dict) or not isinstance(items.get("drugList"), list):
+        if not isinstance(items, dict) or not isinstance(items.get("drugs"), list):
             continue
         drugs = []
-        for drug in items["drugList"]:
+        for drug in items["drugs"]:
             if not isinstance(drug, dict):
                 drugs.append(drug)
                 continue
@@ -357,7 +357,7 @@ def postprocess_prescriptions(record: dict[str, Any]) -> dict[str, Any]:
                 drugs.extend({**drug, "drug_name": part, "drug_num": amount} for part in names)
             else:
                 drugs.append({**drug, "drug_num": amount})
-        items["drugList"] = drugs
+        items["drugs"] = drugs
     return fill_missing_herbal_units(record)
 
 
