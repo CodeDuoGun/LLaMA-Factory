@@ -523,7 +523,7 @@ class MedicalAnalysis:
             if prescription.get("usage_type") != "内服":
                 external_count += 1
                 continue
-            drug_list = (prescription.get("prescription_items") or {}).get("drugList") or []
+            drug_list = (prescription.get("prescription_items") or {}).get("drugList") or (prescription.get("prescription_items") or {}).get("drugs") or []
             internal.append((prescription, drug_list))
             process = _clean(prescription.get("drug_process_name"))
             if process:
@@ -550,7 +550,7 @@ class MedicalAnalysis:
         prescriptions = []
         for prescription in record.get("ps") or []:
             drugs = []
-            for item in (prescription.get("prescription_items") or {}).get("drugList") or []:
+            for item in (prescription.get("prescription_items") or {}).get("drugList") or (prescription.get("prescription_items") or {}).get("drugs") or []:
                 drug_id = str(item.get("drug_id") or _clean(item.get("drug_name") or item.get("show_name")))
                 name = _clean(item.get("show_name") or item.get("drug_name") or item.get("sub_drug_name"))
                 if not drug_id and not name:

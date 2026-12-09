@@ -60,7 +60,7 @@ def _record(
                 "usage_type": "内服",
                 "drug_process_name": "饮片",
                 "prescription_items": {
-                    "drugList": [
+                    "drugs": [
                         {
                             "drug_id": index + 1,
                             "drug_name": drug,

@@ -49,7 +49,7 @@ def _record(visit_id: int, date: str, first: str, drugs: list[dict], history: st
                 "usage_type": "内服",
                 "drug_process_name": "饮片",
                 "use_limit": "14_1_2",
-                "prescription_items": {"drugList": drugs},
+                "prescription_items": {"drugs": drugs},
             }
         ],
     }
@@ -166,12 +166,12 @@ def test_patient_timeline_returns_all_prescriptions_with_usage_type() -> None:
             {
                 "usage_type": "外用",
                 "drug_process_name": "散剂",
-                "prescription_items": {"drugList": [_drug(2, "炉甘石", 30)]},
+                "prescription_items": {"drugs": [_drug(2, "炉甘石", 30)]},
             },
             {
                 "usage_type": "代茶饮",
                 "drug_process_name": "饮片",
-                "prescription_items": {"drugList": [_drug(3, "菊花", 6)]},
+                "prescription_items": {"drugs": [_drug(3, "菊花", 6)]},
             },
         ]
     )

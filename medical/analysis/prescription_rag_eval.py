@@ -103,7 +103,7 @@ def _prescription_drugs(value: Any) -> list[dict[str, Any]]:
                 continue
         if not isinstance(items, dict):
             continue
-        drug_list = items.get("drugList") or items.get("drug_list") or items.get("drugs") or []
+        drug_list = items.get("drugList") or items.get("drugs") or []
         for item in drug_list:
             if not isinstance(item, dict):
                 continue

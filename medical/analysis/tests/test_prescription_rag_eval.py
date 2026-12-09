@@ -136,13 +136,13 @@ def test_dataset_repository_accepts_full_medical_records_and_builds_prior_visits
                 {
                     "usage_type": "内服",
                     "prescription_items": {
-                        "drugList": [{"show_name": "白术", "drug_weight": "10", "unit_name": "g"}]
+                        "drugs": [{"show_name": "白术", "drug_weight": "10", "unit_name": "g"}]
                     },
                 },
                 {
                     "usage_type": "外用",
                     "prescription_items": {
-                        "drugList": [{"show_name": "苦参", "drug_weight": "20", "unit_name": "g"}]
+                        "drugs": [{"show_name": "苦参", "drug_weight": "20", "unit_name": "g"}]
                     },
                 },
             ],
@@ -158,7 +158,7 @@ def test_dataset_repository_accepts_full_medical_records_and_builds_prior_visits
                 {
                     "usage_type": "内服",
                     "prescription_items": {
-                        "drugList": [{"show_name": "茯苓", "drug_weight": 15, "unit_name": "克"}]
+                        "drugs": [{"show_name": "茯苓", "drug_weight": 15, "unit_name": "克"}]
                     },
                 }
             ],
