@@ -61,7 +61,7 @@ DEFAULT_AI_OPERATOR = "AI"
 DEFAULT_HUMAN_OPERATOR = "HUMAN"
 DEFAULT_AI_PROCESSING_VERSION = "2026-07-28"
 DEFAULT_STATUS = "unprocessed"
-PROTECTED_IMPORT_STATUSES = frozenset({"labeld", "labeled", "initial_labeled", "deleted"})
+PROTECTED_IMPORT_STATUSES = frozenset({"labeld", "labeled", "initial_labeled", "deleted", "problem", "labeling"})
 
 NAME_USE_LIMIT_ID_MAPPING = {
     "饮片": 1,
