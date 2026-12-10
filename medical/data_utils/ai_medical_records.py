@@ -584,17 +584,38 @@ def format_drugs(
                     "decoction_name": drug.get("decoction_name", ""),
                 })
     except Exception:
-        logger.error(f"drug ={drugs} err={traceback.format_exc()}")
+        logger.error(f"处方药品格式化失败: drug_process_name={drug_process_name}, err={traceback.format_exc()}")
+        raise
     return result
 
-def format_ps(ps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def format_ps(ps: list[dict[str, Any]], *, order_sn: str = "") -> list[dict[str, Any]]:
     """格式化处方列表,用于es存储. 这个用于
     不同drug_process_name , 获取药品明细的字段不同
     """
-    if not ps:
+    if ps is None or ps == []:
         return []
+    if not isinstance(ps, list):
+        logger.error(f"处方格式不匹配: order_sn={order_sn}, ps 必须是数组, actual_type={type(ps).__name__}")
+        raise ValueError(f"order_sn={order_sn}: ps 必须是数组")
     result = []
-    for p in ps:
+    for index, p in enumerate(ps, start=1):
+        def invalid(reason: str) -> None:
+            logger.error(f"处方格式不匹配: order_sn={order_sn}, prescription_index={index}, {reason}")
+            raise ValueError(f"order_sn={order_sn} 第 {index} 张处方: {reason}")
+
+        if not isinstance(p, dict):
+            invalid(f"处方必须是对象, actual_type={type(p).__name__}")
+        items = p.get("prescription_items")
+        if not isinstance(items, dict):
+            invalid(f"prescription_items 必须是对象, actual_type={type(items).__name__}")
+        drug_key = "drugs" if "drugs" in items else "drugList" if "drugList" in items else None
+        if drug_key is None:
+            invalid("prescription_items 缺少 drugs 或 drugList")
+        drugs = items[drug_key]
+        if not isinstance(drugs, list):
+            invalid(f"prescription_items.{drug_key} 必须是数组")
+        if any(not isinstance(drug, dict) for drug in drugs):
+            invalid(f"prescription_items.{drug_key} 中的药品必须是对象")
         usage_type = p.get("usage_type", "")
         format_p = {
             "usage_type": usage_type,
@@ -605,31 +626,33 @@ def format_ps(ps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
         # 解析西药结构
         if p.get("drug_process_name") in ("西药","保健品", "中成药"):
-            format_p["usage_desc"] = p.get("prescription_items", {}).get("drugList", [])[-1].get("use_limit_text", "")
+            format_p["usage_desc"] = drugs[-1].get("use_limit_text", "") if drugs else p.get("usage_desc", "")
             format_p["drugs"] = format_drugs(
-                p.get("prescription_items", {}).get("drugList", []), usage_type, p.get("drug_process_name", "")
+                drugs, usage_type, p.get("drug_process_name", "")
             )
         # 解析经验方结构
         elif p.get("drug_process_name") == "经验方":
-            format_p["usage_desc"] = p.get("prescription_items", {}).get("drugList", [])[-1].get("use_limit_text", "")
+            format_p["usage_desc"] = drugs[-1].get("use_limit_text", "") if drugs else p.get("usage_desc", "")
             # 经验方只给出经验方的名字，不给出具体药物明细
-            drugs = p.get("prescription_items", {}).get("drugList", [])[-1]
+            drug = drugs[-1] if drugs else None
             format_p["drugs"] = [{
-                "drug_name": drugs.get("sub_drug_name", ""),
-                "drug_num": drugs.get("drug_num", 0),
-                "unit_name": drugs.get("unit_name", ""),
-                "max_use": drugs.get("max_use", ""), 
-                "min_use": drugs.get("min_use", ""),
-                "decoction_name": drugs.get("decoction_name", ""),
-            }]
+                "drug_name": drug.get("sub_drug_name", ""),
+                "drug_num": drug.get("drug_num", 0),
+                "unit_name": drug.get("unit_name", ""),
+                "max_use": drug.get("max_use", ""),
+                "min_use": drug.get("min_use", ""),
+                "decoction_name": drug.get("decoction_name", ""),
+            }] if drug else []
         # 解析饮片颗粒结构
         elif p.get("drug_process_name") in ("颗粒", "饮片","膏方", "蜜丸","水蜜丸","粉剂","浓缩丸","水丸","糊丸", "小蜜丸"):
             format_p["usage_desc"] = p.get("usage_desc", "")
             format_p["drugs"] = format_drugs(
-                p.get("prescription_items", {}).get("drugList", []), usage_type, p.get("drug_process_name", "")
+                drugs, usage_type, p.get("drug_process_name", "")
             )
         else:
-            raise ValueError(f"不支持的药品类型={p.get('drug_process_name')}, ps={p}")
+            invalid(f"不支持的药品类型={p.get('drug_process_name')}")
+        # 标注平台读取原始处方时使用 prescription_items.drugs。
+        format_p["prescription_items"] = {"drugs": format_p["drugs"]}
         result.append(format_p)
 
     return result
@@ -715,7 +738,11 @@ class AIMedicalRecordRepository:
                     row["patient_weight"] = 0
                 # 特殊处理处方列表
                 print(f"dealing ordersn: {row['order_sn']}")
-                row["ps"] = format_ps(row["ps"])
+                try:
+                    row["ps"] = format_ps(row["ps"], order_sn=row["order_sn"])
+                except Exception:
+                    logger.error(f"处方导入失败: order_sn={row['order_sn']}, err={traceback.format_exc()}")
+                    raise
                 if row["order_sn"] in existing_order_sns:
                     rows_to_update.append(row)
                 else:

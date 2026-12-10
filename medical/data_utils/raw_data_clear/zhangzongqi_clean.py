@@ -264,7 +264,10 @@ async def call_model(agent: StructuredAgent[Any], content: Any, retries: int) ->
             fence = chr(96) * 3
             if raw_text.startswith(fence) and raw_text.endswith(fence):
                 raw_text = re.sub(r"^" + fence + r"(?:json)?\s*|\s*" + fence + r"$", "", raw_text, flags=re.I).strip()
-            return agent.schema.model_validate(json.loads(raw_text)).model_dump()
+            parsed = json.loads(raw_text)
+            if agent.schema is MergedVisits and isinstance(parsed, list):
+                parsed = {"items": parsed}
+            return agent.schema.model_validate(parsed).model_dump()
         except Exception as exc:
             if attempt == retries:
                 logger.error(f"模型调用失败 agent={agent.name} attempts={attempt + 1}: {type(exc).__name__}: {exc}")
@@ -434,7 +437,10 @@ async def run(args: argparse.Namespace) -> int:
             write_records_jsonl(target, existing_records)
             logger.info("所选 PDF 均已清洗，无需处理")
             return 0
-
+    # print(pdf_paths)
+    # import pdb
+    # pdb.set_trace()
+    # pdf_paths = [Path("/Users/tangxueduo/Projects/LLaMA-Factory/medical/data/二期南区/doctor_168_张宗岐/23112026164340/23112026164340.pdf")]
     if not args.vision_model or not args.text_model:
         raise ValueError("请在 .env 中设置 MEDICAL_AGENT_MODEL，或通过 --vision-model 和 --text-model 指定模型")
     key = os.getenv("DASHSCOPE_API_KEY")
@@ -444,6 +450,7 @@ async def run(args: argparse.Namespace) -> int:
     images_by_pdf = convert_pdfs_to_images(
         args.input_dir, dpi=args.dpi, pdf_paths=pdf_paths, pdftoppm=args.pdftoppm
     )
+    
     logger.info(
         f"开始张宗岐病历清洗 pdfs={len(images_by_pdf)} concurrency={args.concurrency} "
         f"vision_model={args.vision_model} text_model={args.text_model}"
@@ -528,7 +535,7 @@ def main() -> None:
 if __name__ == "__main__":
     """
     nohup caffeinate -i /Users/tangxueduo/anaconda3/envs/llama_factory/bin/python -u \
-  medical/data_utils/raw_data_clear/zhangzongqi_clean.py --limit 100 \
-  > medical/processed_data/doctor_168_张宗岐/zhang_clean_limit100.log 2>&1 < /dev/null &
+  medical/data_utils/raw_data_clear/zhangzongqi_clean.py --limit 200 --reclean \
+  > medical/processed_data/doctor_168_张宗岐/zhang_clean_200.log 2>&1 < /dev/null &
     """
     main()
