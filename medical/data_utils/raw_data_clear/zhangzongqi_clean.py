@@ -28,6 +28,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
+import unicodedata
+from decimal import Decimal, InvalidOperation
+from medical.data_utils.clear_tool import normalize_drug_num
+import cn2an
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -223,6 +227,13 @@ def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> d
         {"id": None, "prescription_order_id": f"{order_sn}_p{index:02d}", "order_sn": order_sn, **prescription}
         for index, prescription in enumerate(item.get("ps", []), 1)
     ]
+    # 处理药态为饮片的unit_name为空的处方
+    for idx, prescription in enumerate(record["ps"]):
+        if prescription.get("drug_process_name") in ("饮片", "颗粒"):
+            drugs = prescription.get("prescription_items", "").get("drugs",[])
+            drugs = [{**item, "unit_name": item.get("unit_name") or "g"} for item in drugs]
+
+        drugs = [{"drug_name": item.get("drug_name"), "drug_num": normalize_drug_num(item.get("drug_num")), "unit_name": item.get("unit_name") or "g"} for item in drugs]
     record["is_old_medical_history"] = "是" if record["old_medical_history"] else ""
     for field in ("allergic", "personal", "family"):
         record[f"is_{field}_history"] = "是" if record[f"{field}_history"] else ""

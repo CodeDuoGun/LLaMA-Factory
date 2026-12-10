@@ -18,3 +18,4 @@ Pillow
 opencv-python-headless
 elasticsearch-dsl==8.17.1
 openpyxl
+cn2an

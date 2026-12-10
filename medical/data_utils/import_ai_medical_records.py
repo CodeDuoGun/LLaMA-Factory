@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     import_parser = subparsers.add_parser(
         "import",
-        help="创建表并批量写入 JSONL，跳过已标注状态的记录，其余按 order_sn 更新或插入",
+        help="创建表并批量写入 JSONL，跳过已标注或已删除的记录，其余按 order_sn 更新或插入",
     )
     import_parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     import_parser.add_argument("--batch-size", type=int, default=100)
@@ -132,17 +132,20 @@ PYTHONPATH=. python -m medical.data_utils.import_ai_medical_records import \
 
     if args.command == "import":
         skipped_count = [0]
+        skipped_status_count = [0]
         repository.create_table()
         count = repository.batch_upsert_by_order_sn(
             _records_for_import(
                 iter_jsonl(args.input), skipped_count, allow_no_ai_fields=args.allow_no_ai_fields
             ),
             batch_size=args.batch_size,
+            skipped_status_count=skipped_status_count,
         )
         print(
             f"已写入或更新 {count} 条 AI 病例标注记录；"
             f"跳过 {skipped_count[0]} 条不含 ai_ 字段的记录；"
-            f"已标注状态的记录已跳过；其余 order_sn 已存在的记录已更新；数据表: {repository.table.name}"
+            f"因 status 跳过 {skipped_status_count[0]} 条病历；"
+            f"其余 order_sn 已存在的记录已更新；数据表: {repository.table.name}"
         )
     elif args.command == "add-treatment-principle-column":
         if not args.yes:

@@ -61,7 +61,7 @@ DEFAULT_AI_OPERATOR = "AI"
 DEFAULT_HUMAN_OPERATOR = "HUMAN"
 DEFAULT_AI_PROCESSING_VERSION = "2026-07-28"
 DEFAULT_STATUS = "unprocessed"
-PROTECTED_IMPORT_STATUSES = frozenset({"labeld", "labeled", "initial_labeled"})
+PROTECTED_IMPORT_STATUSES = frozenset({"labeld", "labeled", "initial_labeled", "deleted"})
 
 NAME_USE_LIMIT_ID_MAPPING = {
     "饮片": 1,
@@ -697,10 +697,11 @@ class AIMedicalRecordRepository:
         records: Iterable[Mapping[str, Any]],
         *,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        skipped_status_count: list[int] | None = None,
     ) -> int:
         """分批写入病历；order_sn 已存在时更新该记录，否则插入新记录。
 
-        已有或待导入记录处于标注状态时，不更新或插入该记录。
+        已有或待导入记录处于受保护状态时，不更新或插入该记录。
         """
         total = 0
         available_columns = self._available_column_names()
@@ -719,16 +720,21 @@ class AIMedicalRecordRepository:
                     filters={"order_sn": list(existing_order_sns)},
                     columns=["order_sn", "operator", "status"],
                 )
-                skip_order_sns = {
-                    rec["order_sn"]
+                protected_status_by_order_sn = {
+                    rec["order_sn"]: rec["status"]
                     for rec in existing_records
                     if rec.get("status") in PROTECTED_IMPORT_STATUSES
                 }
             else:
-                skip_order_sns = set()
+                protected_status_by_order_sn = {}
             for row in rows:
-                if row["order_sn"] in skip_order_sns or row.get("status") in PROTECTED_IMPORT_STATUSES:
-                    print(f"[SKIP] order_sn={row['order_sn']}：已标注状态，不更新或插入")
+                protected_status = protected_status_by_order_sn.get(row["order_sn"])
+                if protected_status is None and row.get("status") in PROTECTED_IMPORT_STATUSES:
+                    protected_status = row["status"]
+                if protected_status is not None:
+                    if skipped_status_count is not None:
+                        skipped_status_count[0] += 1
+                    print(f"[SKIP] order_sn={row['order_sn']}：status={protected_status}，不更新或插入")
                     continue
 
                 # 针对类型与数据库不一致字段修正

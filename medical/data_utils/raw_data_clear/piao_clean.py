@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if __package__ in (None, ""):
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -46,6 +47,7 @@ from medical.data_utils.raw_data_clear.zhangzongqi_clean import (  # noqa: E402
     extract_image,
 )
 from medical.utils.log import logger  # noqa: E402
+from medical.data_utils.clear_tool import normalize_drug_num
 
 
 DEFAULT_INPUT = PROJECT_ROOT / "medical/data/二期南区/doctor_677_朴炳奎"
@@ -313,14 +315,6 @@ def convert_pdfs_to_images(
     image_count = sum(len(images) for images in images_by_pdf.values())
     logger.info(f"PDF 转图全部完成 pdfs={len(pdf_paths)} images={image_count} patient_root={patient_root}")
     return images_by_pdf
-
-
-def normalize_drug_num(value: Any, *, compound: bool = False) -> str:
-    """Normalize financial Chinese numerals and per-drug dose prefixes."""
-    amount = ("" if value is None else str(value)).strip().translate(CHINESE_NUMERAL_TRANSLATION)
-    if compound:
-        amount = re.sub(r"^(?:各|或|每味|每种|均)\s*", "", amount)
-    return amount
 
 
 def fill_missing_herbal_units(record: dict[str, Any]) -> dict[str, Any]:

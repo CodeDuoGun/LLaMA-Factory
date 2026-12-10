@@ -49,11 +49,12 @@ python medical/data_utils/online_record_processor.py \
 
 ```bash
 python medical/data_utils/online_record_processor.py \
-  --input medical/data/二期online/刘根尚_AI医生分身混合问诊数据_678_20261117152544.json \
+  --input medical/processed_data/doctor_425_于振宣/medical_record_agent_failures_stage.jsonl \
   --output-dir medical/processed_data \
-  --doctor-id 678 \
-  --batch-size 1 \
+  --doctor-id 425 \
+  --batch-size 5 \
   --limit 100 \
+  --reprocess \
   --progress-every 1
 ```
 
