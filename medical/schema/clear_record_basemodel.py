@@ -3,6 +3,56 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 
+class DrugItem(BaseModel):
+    """One legible prescribed drug."""
+
+    drug_name: str = ""
+    drug_num: str = ""
+    unit_name: str = ""
+
+
+class PrescriptionItem(BaseModel):
+    """One prescription for a visit."""
+
+    usage_type: str = ""
+    drug_process_name: str = ""
+    use_limit: str = ""
+    doctor_advice: str = ""
+    usage_desc: str = ""
+    prescription_items: dict[str, list[DrugItem]] = Field(default_factory=lambda: {"drugs": []})
+    
+
+class VisitItem(BaseModel):
+    """Cleaned fields for exactly one encounter."""
+
+    patient_name: str = ""
+    patient_sex: str = ""
+    is_first: str = Field(default="", description="仅填写初诊或复诊；无法判断时留空")
+    see_doc_time: str = ""
+    patient_age: str = ""
+    patient_appeal: str = ""
+    new_medical_history: str = ""
+    old_medical_history: str = ""
+    allergic_history: str = ""
+    personal_history: str = ""
+    special_history: str = ""
+    birth_detail: str = ""
+    marriage_history: str = ""
+    family_history: str = ""
+    admin_face_describe: str = ""
+    admin_report_describe: str = ""
+    diagnosis_illness: str = ""
+    diagnosis_disease: str = ""
+    diagnosis_sickness: str = ""
+    ps: list[PrescriptionItem] = Field(default_factory=list)
+
+
+class MergedVisits(BaseModel):
+    """Visits merged from all images of one patient."""
+
+    items: list[VisitItem]
+
+
 class AgentReviewResult(BaseModel):
     """评审 Agent 对业务 Agent 结构化结果的审核意见."""
 

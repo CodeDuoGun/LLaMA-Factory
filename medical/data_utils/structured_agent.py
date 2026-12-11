@@ -101,6 +101,22 @@ class StructuredAgentResult(Generic[SchemaT]):
     output: SchemaT
     trace: str = ""
 
+class TextExtractionAgent:
+    """Read one image as plain clinical text."""
+
+    def __init__(self, model: Any, prompt: str) -> None:
+        self.model = model
+        self.prompt = prompt
+        self.name = "zhangzongqi_image_extractor"
+
+    async def ainvoke(self, content: Any) -> str:
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        response = await self.model.ainvoke([SystemMessage(content=self.prompt), HumanMessage(content=content)])
+        if not isinstance(response.content, str) or not response.content.strip():
+            raise ValueError("单图模型未返回纯文本")
+        return response.content.strip()
+
 
 class StructuredAgent(Generic[SchemaT]):
     """Invoke one Agent and normalize provider output into a validated Pydantic model."""

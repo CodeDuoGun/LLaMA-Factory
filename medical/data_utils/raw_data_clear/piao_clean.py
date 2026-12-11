@@ -18,34 +18,24 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import filecmp
 import hashlib
 import json
 import os
 import re
-import shutil
-import subprocess
+import traceback
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-
-import cv2
-import numpy as np
-from PIL import Image
+from medical.data_utils.structured_agent import TextExtractionAgent
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if __package__ in (None, ""):
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from medical.data_utils.raw_data_clear.zhangzongqi_clean import (  # noqa: E402
-    MergedVisits,
-    TextExtractionAgent,
-    build_record,
-    call_model,
-    extract_image,
-)
+from medical.schema.clear_record_basemodel import MergedVisits
+from medical.data_utils.clear_tool import build_record, discover_pdf_paths, call_model, extract_image, convert_pdfs_to_images
 from medical.utils.log import logger  # noqa: E402
 from medical.data_utils.clear_tool import normalize_drug_num
 
@@ -53,10 +43,8 @@ from medical.data_utils.clear_tool import normalize_drug_num
 DEFAULT_INPUT = PROJECT_ROOT / "medical/data/二期南区/doctor_677_朴炳奎"
 DEFAULT_OUTPUT = PROJECT_ROOT / "medical/processed_data/doctor_677_朴炳奎"
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-PDF_SUFFIX = ".pdf"
 PIAO_IMAGE_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/piao_recordimg_clean.txt"
 PIAO_MERGE_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/piao_record_merge_clean.txt"
-IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 COMPOUND_DRUGS = {
     "炒三仙": ("炒山楂", "炒神曲", "炒麦芽"),
     "焦三仙": ("焦山楂", "焦神曲", "焦麦芽"),
@@ -142,181 +130,6 @@ def record_belongs_to_pdf(record: dict[str, Any], pdf_path: Path) -> bool:
     return order_sn.startswith(current_prefix) or order_sn.startswith(legacy_prefix)
 
 
-def discover_pdf_paths(input_dir: Path, patient_root: Path) -> list[Path]:
-    """Find top-level PDFs and PDFs already archived in same-name patient folders."""
-    pdf_by_patient = {
-        path.stem: path
-        for path in input_dir.iterdir()
-        if path.is_file() and path.suffix.lower() == PDF_SUFFIX
-    }
-    if patient_root.is_dir():
-        for patient_dir in patient_root.iterdir():
-            if not patient_dir.is_dir():
-                continue
-            for path in patient_dir.iterdir():
-                if path.is_file() and path.suffix.lower() == PDF_SUFFIX and path.stem == patient_dir.name:
-                    pdf_by_patient.setdefault(patient_dir.name, path)
-    return sorted(pdf_by_patient.values(), key=lambda path: path.name.casefold())
-
-
-def is_blank_image(
-    image: Image.Image,
-    gray_threshold: int = 200,
-    min_area: int = 8,
-    blank_ratio: float = 0.01,
-) -> bool:
-    """Identify scanned pages with too few meaningful dark pixels."""
-    gray = np.array(image.convert("L"))
-    _, binary = cv2.threshold(gray, gray_threshold, 255, cv2.THRESH_BINARY_INV)
-    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    valid_pixels = sum(
-        int(stats[index, cv2.CC_STAT_AREA])
-        for index in range(1, num_labels)
-        if stats[index, cv2.CC_STAT_AREA] >= min_area
-    )
-    print(valid_pixels / gray.size,(valid_pixels / gray.size) < blank_ratio)
-    return (valid_pixels / gray.size) < blank_ratio
-
-
-def empty_rendered_page_reason(path: Path) -> str | None:
-    """Return why a rendered PNG has no usable page content."""
-    if path.stat().st_size == 0:
-        return "图片文件为 0 字节"
-    try:
-        with Image.open(path) as image:
-            if image.width == 0 or image.height == 0:
-                return "图片尺寸为空"
-            if is_blank_image(image):
-                return "有效笔画像素占比低于空白阈值"
-    except OSError as error:
-        return f"图片无法解码：{type(error).__name__}"
-    return None
-
-
-def convert_pdfs_to_images(
-    input_dir: Path,
-    *,
-    dpi: int,
-    limit: int | None = None,
-    pdf_paths: list[Path] | None = None,
-    patient_root: Path | None = None,
-    pdftoppm: str = "pdftoppm",
-) -> dict[Path, list[Path]]:
-    """Move each PDF into its patient folder and render pages under that folder's img/."""
-    if pdf_paths is None:
-        root = patient_root or input_dir
-        pdf_paths = discover_pdf_paths(input_dir, root)
-    if limit is not None:
-        pdf_paths = pdf_paths[:limit]
-    if not pdf_paths:
-        raise ValueError(f"目录中没有 PDF 文件: {input_dir}")
-    patient_root = patient_root or input_dir
-    patient_root.mkdir(parents=True, exist_ok=True)
-    images_by_pdf: dict[Path, list[Path]] = {}
-
-    for pdf_path in pdf_paths:
-        patient_dir = patient_root / pdf_path.stem
-        patient_dir.mkdir(parents=True, exist_ok=True)
-        patient_pdf = patient_dir / pdf_path.name
-        if pdf_path.resolve() != patient_pdf.resolve():
-            if patient_pdf.exists():
-                if not filecmp.cmp(pdf_path, patient_pdf, shallow=False):
-                    raise FileExistsError(f"同名患者文件夹中已有不同内容的 PDF，未覆盖: {patient_pdf}")
-                pdf_path.unlink()
-                logger.info(f"删除外层重复 PDF patient={patient_dir.name} pdf={pdf_path.name}")
-            else:
-                shutil.move(str(pdf_path), str(patient_pdf))
-                logger.info(f"PDF 已移入患者文件夹 patient={patient_dir.name} pdf={patient_pdf.name}")
-        pdf_path = patient_pdf
-
-        image_dir = patient_dir / "img"
-        image_dir.mkdir(parents=True, exist_ok=True)
-        if any(image_dir.iterdir()):
-            existing_images = sorted(
-                (
-                    path
-                    for path in image_dir.iterdir()
-                    if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES and path.stem.isdigit()
-                ),
-                key=lambda path: int(path.stem),
-            )
-            if not existing_images:
-                raise ValueError(f"图片目录非空但没有序号图片，无法清洗: {image_dir}")
-            images_by_pdf[pdf_path] = existing_images
-            logger.info(
-                f"复用已有图片 patient={patient_dir.name} images={len(existing_images)} image_dir={image_dir}"
-            )
-            continue
-
-        if shutil.which(pdftoppm) is None:
-            raise RuntimeError(f"找不到 PDF 转图工具 {pdftoppm!r}，请安装 Poppler 或通过 --pdftoppm 指定可执行文件")
-        manifest: list[dict[str, Any]] = []
-        with tempfile.TemporaryDirectory(prefix="piao_pdf_", dir=image_dir) as temporary_dir:
-            prefix = Path(temporary_dir) / "page"
-            result = subprocess.run(
-                [pdftoppm, "-q", "-png", "-r", str(dpi), str(patient_pdf), str(prefix)],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode:
-                detail = result.stderr.strip() or result.stdout.strip()
-                raise RuntimeError(f"PDF 转图失败: {pdf_path.name}: {detail}")
-
-            rendered_pages = sorted(
-                Path(temporary_dir).glob("page-*.png"),
-                key=lambda path: int(path.stem.rsplit("-", 1)[1]),
-            )
-            if not rendered_pages:
-                raise RuntimeError(f"PDF 未生成页面图片: {pdf_path}")
-
-            pdf_images: list[Path] = []
-            skipped_pages = 0
-            for page_number, page_path in enumerate(rendered_pages, start=1):
-                skip_reason = empty_rendered_page_reason(page_path)
-                if skip_reason:
-                    skipped_pages += 1
-                    logger.warning(
-                        f"跳过 PDF 页面 patient={patient_dir.name} pdf={patient_pdf.name} "
-                        f"page={page_number} reason={skip_reason}"
-                    )
-                    page_path.unlink()
-                    continue
-                image_path = image_dir / f"{page_number:06d}.png"
-                page_path.replace(image_path)
-                pdf_images.append(image_path)
-                manifest.append(
-                    {
-                        "sequence": page_number,
-                        "image": image_path.name,
-                        "source_pdf": pdf_path.name,
-                        "page": page_number,
-                    }
-                )
-            if not pdf_images:
-                raise RuntimeError(
-                    f"PDF 没有可用页面图片: patient={patient_dir.name} pdf={patient_pdf.name} "
-                    f"skipped_pages={skipped_pages}"
-                )
-            images_by_pdf[pdf_path] = pdf_images
-        current_images = {path.name for path in images_by_pdf[pdf_path]}
-        for old_image in image_dir.glob("*.png"):
-            if old_image.stem.isdigit() and old_image.name not in current_images:
-                old_image.unlink()
-        manifest_path = image_dir / "manifest.json"
-        temporary_manifest = image_dir / ".manifest.json.tmp"
-        temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temporary_manifest.replace(manifest_path)
-        logger.info(
-            f"PDF 转图完成 patient={patient_dir.name} pdf={patient_pdf} "
-            f"pages={len(images_by_pdf[pdf_path])} skipped_pages={skipped_pages} image_dir={image_dir}"
-        )
-
-    image_count = sum(len(images) for images in images_by_pdf.values())
-    logger.info(f"PDF 转图全部完成 pdfs={len(pdf_paths)} images={image_count} patient_root={patient_root}")
-    return images_by_pdf
-
-
 def fill_missing_herbal_units(record: dict[str, Any]) -> dict[str, Any]:
     """Default missing herbal drug units to grams without changing other fields."""
     for prescription in record.get("ps") or []:
@@ -332,19 +145,20 @@ def fill_missing_herbal_units(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def postprocess_prescriptions(record: dict[str, Any]) -> dict[str, Any]:
-    """Expand compound drug names and normalize prescription metadata."""
+    """Expand drug names and normalize prescription metadata."""
     for prescription in record.get("ps") or []:
         items = prescription.get("prescription_items")
         if not isinstance(items, dict) or not isinstance(items.get("drugs"), list):
             continue
+        print(f"items: {items}")
         drugs = []
-        for drug in items["drugs"]:
+        for drug in items.get("drugs", []):
             if not isinstance(drug, dict):
                 drugs.append(drug)
                 continue
             name = str(drug.get("drug_name") or "").strip()
             names = COMPOUND_DRUGS.get(name)
-            amount = normalize_drug_num(drug.get("drug_num"), compound=bool(names))
+            amount = normalize_drug_num(drug.get("drug_num"))
             if name in HEALTH_PRODUCT_DRUGS:
                 prescription["drug_process_name"] = "保健品"
             if names:
@@ -367,7 +181,7 @@ def make_record(item: dict[str, Any], source_pdf: Path, visit_order: int, doctor
     if date_match:
         date_key = f"{date_match.group(1)}-{int(date_match.group(2)):02d}-{int(date_match.group(3)):02d}"
     else:
-        date_key = re.sub(r"[^0-9A-Za-z-]", "", visit_date) or f"undated-{visit_order:03d}"
+        date_key = "1999-01-01"
     order_sn = f"{source_pdf.stem}_{date_key}"
     record["patient_id"] = source_pdf.stem
     record["order_sn"] = order_sn
@@ -536,15 +350,18 @@ async def run(args: argparse.Namespace) -> int:
                 ),
                 args.retries,
             )
-        if not isinstance(merged, dict) or not isinstance(merged.get("items"), list):
-            raise ValueError(f"合并结果必须为包含 items 数组的 JSON 对象: {pdf_path.name}")
-        if any(not isinstance(item, dict) for item in merged["items"]):
-            raise ValueError(f"items 中存在非对象: {pdf_path.name}")
-        records = [
-            make_record(item, pdf_path, visit_order, args.doctor_name)
-            for visit_order, item in enumerate(merged["items"], start=1)
-        ]
-        logger.info(f"PDF 病史结构化完成 pdf={pdf_path.name} images={len(pdf_images)} visits={len(records)}")
+        try:
+            if not isinstance(merged, dict) or not isinstance(merged.get("items"), list):
+                raise ValueError(f"合并结果必须为包含 items 数组的 JSON 对象: {pdf_path.name}")
+            if any(not isinstance(item, dict) for item in merged["items"]):
+                raise ValueError(f"items 中存在非对象: {pdf_path.name}")
+            records = [
+                make_record(item, pdf_path, visit_order, args.doctor_name)
+                for visit_order, item in enumerate(merged["items"], start=1)
+            ]
+            logger.info(f"PDF 病史结构化完成 pdf={pdf_path.name} images={len(pdf_images)} visits={len(records)}")
+        except Exception:
+            logger.error(traceback.format_exc())
         return records
 
     pdf_paths = list(merge_inputs)
@@ -597,4 +414,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    """
+    nohup caffeinate -i /Users/tangxueduo/anaconda3/envs/llamafactory/bin/python -u \
+  medical/data_utils/raw_data_clear/piao_clean.py --limit 980 \
+  > medical/processed_data/doctor_677_朴炳奎/piao_clean.log 2>&1 < /dev/null &
+    """
     main()

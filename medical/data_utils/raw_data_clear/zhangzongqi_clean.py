@@ -18,20 +18,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
 import hashlib
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-
-from pydantic import BaseModel, Field
-import unicodedata
-from decimal import Decimal, InvalidOperation
-from medical.data_utils.clear_tool import normalize_drug_num
-import cn2an
+from medical.schema.clear_record_basemodel import MergedVisits
+from medical.data_utils.structured_agent import StructuredAgent, TextExtractionAgent
+from medical.data_utils.clear_tool import extract_image, call_model
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -41,112 +36,14 @@ if __package__ in (None, ""):
 from medical.utils.log import logger  # noqa: E402
 
 
-if TYPE_CHECKING:
-    from medical.data_utils.structured_agent import StructuredAgent
-
-
 DEFAULT_INPUT = PROJECT_ROOT / "medical/data/二期南区/doctor_168_张宗岐"
 DEFAULT_OUTPUT = PROJECT_ROOT / "medical/processed_data/doctor_168_张宗岐"
 PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/zhangzongqi_recordimg_clean.txt"
 MERGE_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/zhangzongqi_record_merge_clean.txt"
 RECORD_RULES_PATH = PROJECT_ROOT / "medical/data_utils/prompts/record_clear.txt"
-IMAGE_NAME = re.compile(r"^(\d+)(?:_mask)?$", re.IGNORECASE)
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-STRING_FIELDS = (
-    "order_sn",
-    "inquiry_method",
-    "is_first",
-    "created_at",
-    "start_time",
-    "stop_time",
-    "patient_name",
-    "patient_sex",
-    "patient_age",
-    "patient_idcard",
-    "patient_mobile",
-    "patient_appeal",
-    "doc_ass_stu_appeal",
-    "new_medical_history",
-    "is_old_medical_history",
-    "old_medical_history",
-    "is_allergic_history",
-    "allergic_history",
-    "is_personal_history",
-    "personal_history",
-    "is_special",
-    "special_history",
-    "is_child_history",
-    "birth_detail",
-    "is_marriage_history",
-    "is_family_history",
-    "family_history",
-    "admin_report_describe",
-    "admin_face_describe",
-    "diagnosis_illness",
-    "diagnosis_sickness",
-    "diagnosis_disease",
-    "disposition",
-    "see_doc_time",
-    "doctor_name",
-)
-LIST_FIELDS = (
-    "inspection_report_img",
-    "tongue_face_img",
-    "admin_report_img",
-    "admin_face_img",
-    "ps",
-    "im_msg",
-)
 
-
-class DrugItem(BaseModel):
-    """One legible prescribed drug."""
-
-    drug_name: str = ""
-    drug_num: str = ""
-    unit_name: str = ""
-
-
-class PrescriptionItem(BaseModel):
-    """One prescription for a visit."""
-
-    usage_type: str = ""
-    drug_process_name: str = ""
-    use_limit: str = ""
-    doctor_advice: str = ""
-    usage_desc: str = ""
-    prescription_items: dict[str, list[DrugItem]] = Field(default_factory=lambda: {"drugs": []})
-
-
-class VisitItem(BaseModel):
-    """Cleaned fields for exactly one encounter."""
-
-    patient_name: str = ""
-    patient_sex: str = ""
-    is_first: str = Field(default="", description="仅填写初诊或复诊；无法判断时留空")
-    see_doc_time: str = ""
-    patient_age: str = ""
-    patient_appeal: str = ""
-    new_medical_history: str = ""
-    old_medical_history: str = ""
-    allergic_history: str = ""
-    personal_history: str = ""
-    special_history: str = ""
-    birth_detail: str = ""
-    marriage_history: str = ""
-    family_history: str = ""
-    admin_face_describe: str = ""
-    admin_report_describe: str = ""
-    diagnosis_illness: str = ""
-    diagnosis_disease: str = ""
-    diagnosis_sickness: str = ""
-    ps: list[PrescriptionItem] = Field(default_factory=list)
-
-
-class MergedVisits(BaseModel):
-    """Visits merged from all images of one patient."""
-
-    items: list[VisitItem]
+from medical.data_utils.clear_tool import build_record
 
 
 def load_prompts(image_path: Path = PROMPT_PATH, merge_path: Path = MERGE_PROMPT_PATH) -> tuple[str, str]:
@@ -167,180 +64,12 @@ def load_prompts(image_path: Path = PROMPT_PATH, merge_path: Path = MERGE_PROMPT
     return image_prompt, merge_prompt
 
 
-def clinical_text(value: Any) -> str:
-    """Keep clinical details readable in fields that expect strings."""
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, list):
-        return "；".join(part for item in value if (part := clinical_text(item)))
-    if isinstance(value, dict):
-        return json.dumps(value, ensure_ascii=False)
-    return ""
-
-
-def normalize_is_first(value: Any) -> str:
-    """Return the supported Chinese visit labels, or an empty string if unknown."""
-    text = clinical_text(value)
-    return {"初诊": "初诊", "复诊": "复诊", "1": "初诊", "0": "复诊"}.get(text, "")
-
-
-def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> dict[str, Any]:
-    """Map one merged visit onto the raw medical_records_ai.jsonl schema."""
-    record = dict.fromkeys(STRING_FIELDS, "")
-    record.update({field: [] for field in LIST_FIELDS})
-    patient_id = int(patient_name) if patient_name.isascii() and patient_name.isdigit() else 0
-    record.update(
-        {"user_info_id": None, "patient_id": patient_id, "patient_height": None, "patient_weight": None, "doctor_id": 0}
-    )
-    visit_date = clinical_text(item.get("see_doc_time"))
-    date_match = re.search(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})", visit_date)
-    if date_match:
-        date_key = f"{date_match.group(1)}-{int(date_match.group(2)):02d}-{int(date_match.group(3)):02d}"
-    else:
-        date_key = f"undated-{visit_order:03d}"
-    order_sn = f"{patient_name}_{date_key}"
-    record.update(
-        {
-            "order_sn": order_sn,
-            "inquiry_method": "门诊",
-            "created_at": visit_date,
-            "start_time": visit_date,
-            "stop_time": visit_date,
-            "patient_name": patient_name,
-            "doctor_name": "张宗岐",
-            "doctor_id": 168
-        }
-    )
-    for field in VisitItem.model_fields:
-        if field == "ps":
-            continue
-        if field == "marriage_history":
-            record["is_marriage_history"] = clinical_text(item.get(field))
-        elif field == "is_first":
-            record[field] = normalize_is_first(item.get(field))
-        elif field == "patient_name":
-            record[field] = clinical_text(item.get(field)) or patient_name
-        else:
-            record[field] = clinical_text(item.get(field))
-    record["doc_ass_stu_appeal"] = record["patient_appeal"]
-    record["ps"] = [
-        {"id": None, "prescription_order_id": f"{order_sn}_p{index:02d}", "order_sn": order_sn, **prescription}
-        for index, prescription in enumerate(item.get("ps", []), 1)
-    ]
-    # 处理药态为饮片的unit_name为空的处方
-    for idx, prescription in enumerate(record["ps"]):
-        if prescription.get("drug_process_name") in ("饮片", "颗粒"):
-            drugs = prescription.get("prescription_items", "").get("drugs",[])
-            drugs = [{**item, "unit_name": item.get("unit_name") or "g"} for item in drugs]
-
-        drugs = [{"drug_name": item.get("drug_name"), "drug_num": normalize_drug_num(item.get("drug_num")), "unit_name": item.get("unit_name") or "g"} for item in drugs]
-    record["is_old_medical_history"] = "是" if record["old_medical_history"] else ""
-    for field in ("allergic", "personal", "family"):
-        record[f"is_{field}_history"] = "是" if record[f"{field}_history"] else ""
-    record["is_special"] = "是" if record["special_history"] else ""
-    return record
-
 
 def record_belongs_to_pdf(record: dict[str, Any], pdf_path: Path) -> bool:
     """Identify records created from the folder named after a PDF."""
     patient_key = hashlib.sha256(pdf_path.stem.encode("utf-8")).hexdigest()[:12]
     order_sn = str(record.get("order_sn") or "")
     return order_sn.startswith((f"{pdf_path.stem}_", f"zhangzongqi_{patient_key}_"))
-
-
-async def call_model(agent: StructuredAgent[Any], content: Any, retries: int) -> dict[str, Any]:
-    from langchain_core.messages import HumanMessage, SystemMessage
-
-    def chunk_text(chunk: Any) -> str:
-        value = chunk.content
-        if isinstance(value, str):
-            return value
-        if isinstance(value, list):
-            return "".join(
-                block if isinstance(block, str) else str(block.get("text", ""))
-                for block in value
-                if isinstance(block, str) or (isinstance(block, dict) and block.get("type") in {"text", "output_text"})
-            )
-        return ""
-
-    for attempt in range(retries + 1):
-        try:
-            messages = [SystemMessage(content=agent._json_system_prompt()), HumanMessage(content=content)]
-            parts = []
-            async for chunk in agent.runnable.astream(messages):
-                parts.append(chunk_text(chunk))
-            raw_text = "".join(parts).strip()
-            if not raw_text:
-                raise ValueError("合并 agent 的流式响应为空")
-            fence = chr(96) * 3
-            if raw_text.startswith(fence) and raw_text.endswith(fence):
-                raw_text = re.sub(r"^" + fence + r"(?:json)?\s*|\s*" + fence + r"$", "", raw_text, flags=re.I).strip()
-            parsed = json.loads(raw_text)
-            if agent.schema is MergedVisits and isinstance(parsed, list):
-                parsed = {"items": parsed}
-            return agent.schema.model_validate(parsed).model_dump()
-        except Exception as exc:
-            if attempt == retries:
-                logger.error(f"模型调用失败 agent={agent.name} attempts={attempt + 1}: {type(exc).__name__}: {exc}")
-                raise
-            logger.warning(
-                f"模型调用重试 agent={agent.name} attempt={attempt + 1}/{retries + 1}: {type(exc).__name__}: {exc}"
-            )
-            await asyncio.sleep(min(2**attempt, 8))
-    raise AssertionError("unreachable")
-
-
-class TextExtractionAgent:
-    """Read one image as plain clinical text."""
-
-    def __init__(self, model: Any, prompt: str) -> None:
-        self.model = model
-        self.prompt = prompt
-        self.name = "zhangzongqi_image_extractor"
-
-    async def ainvoke(self, content: Any) -> str:
-        from langchain_core.messages import HumanMessage, SystemMessage
-
-        response = await self.model.ainvoke([SystemMessage(content=self.prompt), HumanMessage(content=content)])
-        if not isinstance(response.content, str) or not response.content.strip():
-            raise ValueError("单图模型未返回纯文本")
-        return response.content.strip()
-
-
-async def extract_image(agent: TextExtractionAgent, path: Path, retries: int) -> dict[str, Any]:
-    sequence = int(IMAGE_NAME.fullmatch(path.stem).group(1))
-    patient_dir = path.parent.parent if path.parent.name == "img" else path.parent
-    source_pdf = next(
-        (
-            candidate
-            for candidate in sorted(patient_dir.iterdir(), key=lambda item: item.name.casefold())
-            if candidate.is_file() and candidate.suffix.lower() == ".pdf"
-        ),
-        None,
-    )
-    source_label = f"pdf={source_pdf.name}" if source_pdf else f"patient={path.parent.name}"
-    # print(source_label)
-    # if source_label != "pdf=18112026104115.pdf":
-    #     return
-    logger.info(f"开始解析图片 {source_label} sequence={sequence} image={path.name}")
-    mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-    content = [
-        {"type": "text", "text": "逐字提取本图有效医学病史和处方，返回纯文本。"},
-        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
-    ]
-    for attempt in range(retries + 1):
-        try:
-            result = await agent.ainvoke(content)
-            break
-        except Exception as exc:
-            if attempt == retries:
-                logger.error(f"单图解析失败 sequence={sequence} image={path.name}: {type(exc).__name__}: {exc}")
-                raise
-            logger.warning(f"单图解析重试 sequence={sequence} image={path.name} attempt={attempt + 1}: {exc}")
-            await asyncio.sleep(min(2**attempt, 8))
-    logger.info(f"单图解析结果 {source_label} sequence={sequence} image={path.name}\n{result}")
-    return {"image": path.name, "sequence": sequence, "extraction": result}
 
 
 async def process_patient(
@@ -448,9 +177,7 @@ async def run(args: argparse.Namespace) -> int:
             write_records_jsonl(target, existing_records)
             logger.info("所选 PDF 均已清洗，无需处理")
             return 0
-    # print(pdf_paths)
-    # import pdb
-    # pdb.set_trace()
+
     # pdf_paths = [Path("/Users/tangxueduo/Projects/LLaMA-Factory/medical/data/二期南区/doctor_168_张宗岐/23112026164340/23112026164340.pdf")]
     if not args.vision_model or not args.text_model:
         raise ValueError("请在 .env 中设置 MEDICAL_AGENT_MODEL，或通过 --vision-model 和 --text-model 指定模型")
