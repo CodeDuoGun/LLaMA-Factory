@@ -16,13 +16,14 @@
 
 标注记录和原始记录通过 ``doctor_id + order_sn`` 对齐。标注目录只读取文件名为
 ``medical_records_labeled.jsonl`` 的文件作为更新白名单；原始目录递归读取所有
-JSON/JSONL 文件。处方内容始终取自原始病历的 ``ps``，并复用
-``medical.data_utils.ai_medical_records.format_ps`` 进行格式化。
+JSON/JSONL 文件。二期医生直接使用标注文件中的 ``ps``，无需匹配原始文件；其他医生仍使用原始病历的 ``ps``。
+原始处方复用 ``format_ps`` 格式化，已格式化的标注处方保留，不重复转换。
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping
@@ -32,6 +33,7 @@ from typing import Any
 
 from sqlalchemy import Table, update
 
+from medical.constants import DOCTORS_MAPPING
 from medical.data_utils.ai_medical_records import DEFAULT_TABLE_NAME, format_ps
 from medical.data_utils.db_manager import DBManager
 
@@ -40,6 +42,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LABELED_DIR = Path("/Users/tangxueduo/Projects/tcm-disease-gateway/data/labeled_records")
 DEFAULT_RAW_DIR = PROJECT_ROOT / "medical/data/202301_online"
 LABELED_RECORD_FILE_NAME = "medical_records_labeled.jsonl"
+# 一期六位医生以外的二期名单，ID 复用统一医生映射，兼容同名医生的多个 ID。
+PHASE2_DOCTOR_NAMES = {
+    "于振宣", "刘兴志", "史大卓", "张文彭", "张雪亮", "李佩文", "李方洁", "杨宇飞", "高秀梅",
+    "冯春祥", "崔霞", "杨宗艳", "王素梅", "钱彦方", "刘根尚", "朴炳奎", "张宗岐",
+}
+PHASE2_DOCTOR_IDS = {
+    str(doctor_id) for doctor_id, name in DOCTORS_MAPPING.items() if name in PHASE2_DOCTOR_NAMES
+}
 
 
 RecordKey = tuple[str, str]
@@ -54,6 +64,7 @@ class LabeledRecord:
     order_sn: str
     path: Path
     line_number: int
+    ps: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +167,7 @@ def load_labeled_records(root: Path, doctor_ids: set[str] | None = None) -> dict
                 order_sn=key[1],
                 path=path,
                 line_number=line_number,
+                ps=record.get("ps"),
             )
 
     if not records:
@@ -200,20 +212,53 @@ def load_raw_prescriptions(root: Path, target_keys: set[RecordKey]) -> dict[Reco
     return prescriptions
 
 
+def format_labeled_prescriptions(ps: Any, *, order_sn: str) -> list[dict[str, Any]]:
+    """兼容二期标注文件中的原始、已格式化及混合处方，禁止缺失值清空数据库。"""
+    if not isinstance(ps, list):
+        raise ValueError(f"order_sn={order_sn} 标注 ps 必须是数组，不能缺失或为 null")
+    result = []
+    for prescription in ps:
+        if not isinstance(prescription, dict):
+            raise ValueError(f"order_sn={order_sn} 处方必须是对象")
+        if isinstance(prescription.get("drugs"), list) and all(
+            isinstance(drug, dict) for drug in prescription["drugs"]
+        ):
+            result.append(copy.deepcopy(prescription))
+        elif "prescription_items" in prescription:
+            result.extend(format_ps([prescription], order_sn=order_sn))
+        else:
+            raise ValueError(f"order_sn={order_sn} 处方缺少有效 prescription_items 或 drugs")
+    return result
+
+
 def build_update_plan(
     labeled_records: Mapping[RecordKey, LabeledRecord],
     raw_prescriptions: Mapping[RecordKey, RawPrescription],
 ) -> list[PrescriptionUpdate]:
-    """Format raw ``ps`` values and build the database update plan."""
+    """二期使用标注 ps，其他医生使用原始 ps，建立更新计划。"""
     updates: list[PrescriptionUpdate] = []
     for key, labeled in labeled_records.items():
-        raw = raw_prescriptions[key]
-        try:
-            formatted_ps = format_ps(raw.ps)
-        except Exception as exc:
-            raise ValueError(
-                f"格式化处方失败: doctor_id={key[0]}, order_sn={key[1]}, 文件={raw.path} 第 {raw.record_number} 条"
-            ) from exc
+        if key[0] in PHASE2_DOCTOR_IDS:
+            source_path = labeled.path
+            position = labeled.line_number
+            try:
+                formatted_ps = format_labeled_prescriptions(labeled.ps, order_sn=labeled.order_sn)
+            except Exception as exc:
+                raise ValueError(
+                    f"标注处方格式化失败: doctor_id={key[0]}, order_sn={key[1]}, "
+                    f"文件={source_path} 第 {position} 行"
+                ) from exc
+        else:
+            raw = raw_prescriptions[key]
+            source_path = raw.path
+            position = raw.record_number
+            try:
+                formatted_ps = format_ps(raw.ps, order_sn=labeled.order_sn)
+            except Exception as exc:
+                raise ValueError(
+                    f"格式化处方失败: doctor_id={key[0]}, order_sn={key[1]}, "
+                    f"文件={source_path} 第 {position} 条"
+                ) from exc
         updates.append(
             PrescriptionUpdate(
                 key=key,
@@ -221,7 +266,7 @@ def build_update_plan(
                 order_sn=labeled.order_sn,
                 ps=formatted_ps,
                 labeled_path=labeled.path,
-                raw_path=raw.path,
+                raw_path=source_path,
             )
         )
     return updates
@@ -388,7 +433,14 @@ def main() -> None:
 
         PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py --dry-run
         PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py --yes --batch-size 200
-        PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py --yes --doctor-id 432
+        PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \n
+        --yes --doctor-id 432
+
+        PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
+  --labeled-dir medical/labeled_data \
+  --raw-dir medical/data/二期online \
+  --doctor-id 953 \
+  --dry-run
     """
     args = build_parser().parse_args()
     if not args.dry_run and not args.yes:
@@ -398,10 +450,12 @@ def main() -> None:
 
     doctor_ids = {_text(value) for value in (args.doctor_ids or []) if _text(value)} or None
     labeled_records = load_labeled_records(args.labeled_dir, doctor_ids)
-    raw_prescriptions = load_raw_prescriptions(args.raw_dir, set(labeled_records))
+    raw_keys = {key for key in labeled_records if key[0] not in PHASE2_DOCTOR_IDS}
+    raw_prescriptions = load_raw_prescriptions(args.raw_dir, raw_keys) if raw_keys else {}
     updates = build_update_plan(labeled_records, raw_prescriptions)
     print(
         f"匹配完成：标注记录 {len(labeled_records)} 条，"
+        f"二期标注来源 {len(labeled_records) - len(raw_keys)} 条，"
         f"原始处方 {len(raw_prescriptions)} 条，待更新 ps {len(updates)} 条"
     )
 

@@ -127,6 +127,23 @@ def normalize_drug_num(drug_num: str | int | float | None) -> str:
         return original_value
 
 
+def normalize_drug_dose(drug_num: Any, unit_name: Any) -> tuple[str, str]:
+    """拆分剂量内的明确单位，并复用数字标准化逻辑。"""
+    value = unicodedata.normalize("NFKC", "" if drug_num is None else str(drug_num))
+    value = re.sub(r"\s+", "", value)
+    match = re.fullmatch(
+        r"(各?[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟点\d.半]+)"
+        r"(毫克|千克|克|公斤|毫升|升|枚|个|粒|片|丸|包|袋|支|瓶|滴|根|条|只|朵|对|付|剂|钱|两|kg|mg|ml|g|l)",
+        value,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        amount = normalize_drug_num(match.group(1))
+        if re.fullmatch(r"\d+(?:\.\d+)?", amount):
+            return amount, match.group(2)
+    return normalize_drug_num(drug_num), str(unit_name or "").strip() or "g"
+
+
 def clinical_text(value: Any) -> str:
     """Keep clinical details readable in fields that expect strings."""
     if isinstance(value, str):
@@ -187,13 +204,12 @@ def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> d
         {"id": None, "prescription_order_id": f"{order_sn}_p{index:02d}", "order_sn": order_sn, **prescription}
         for index, prescription in enumerate(item.get("ps", []), 1)
     ]
-    # 处理药态为饮片的unit_name为空的处方
-    for idx, prescription in enumerate(record["ps"]):
-        drugs = prescription.get("prescription_items", "").get("drugs",[])
-        if prescription.get("drug_process_name") in ("饮片", "颗粒"):
-            drugs = [{**item, "unit_name": item.get("unit_name") or "g"} for item in drugs]
-
-        drugs = [{"drug_name": item.get("drug_name"), "drug_num": normalize_drug_num(item.get("drug_num")), "unit_name": item.get("unit_name") or "g"} for item in drugs]
+    for prescription in record["ps"]:
+        prescription_items = prescription.get("prescription_items") or {}
+        for drug in prescription_items.get("drugs", []):
+            amount, unit = normalize_drug_dose(drug.get("drug_num"), drug.get("unit_name"))
+            drug["drug_num"] = amount
+            drug["unit_name"] = unit
     record["is_old_medical_history"] = "是" if record["old_medical_history"] else ""
     for field in ("allergic", "personal", "family"):
         record[f"is_{field}_history"] = "是" if record[f"{field}_history"] else ""
@@ -453,3 +469,35 @@ def convert_pdfs_to_images(
     image_count = sum(len(images) for images in images_by_pdf.values())
     logger.info(f"PDF 转图全部完成 pdfs={len(pdf_paths)} images={image_count} patient_root={patient_root}")
     return images_by_pdf
+
+
+def read_existing_records(path: Path) -> list[dict[str, Any]]:
+    """Read existing JSONL records so completed PDFs can be skipped or replaced."""
+    if not path.is_file():
+        return []
+    records = []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError(f"JSONL 第 {line_number} 行不是对象: {path}")
+        records.append(record)
+    return records
+
+
+def without_ai_fields(record: dict[str, Any]) -> dict[str, Any]:
+    """Remove generated AI fields from a medical record."""
+    return {key: value for key, value in record.items() if not key.startswith("ai_")}
+
+
+def write_records_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    """Atomically replace the output JSONL with records that contain no ai_* fields."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=".medical_records_", suffix=".jsonl", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        for record in records:
+            stream.write(json.dumps(without_ai_fields(record), ensure_ascii=False) + "\n")
+    temporary.replace(path)

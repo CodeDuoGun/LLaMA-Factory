@@ -594,9 +594,6 @@ def format_ps(ps: list[dict[str, Any]], *, order_sn: str = "") -> list[dict[str,
     """
     if ps is None or ps == []:
         return []
-    if not isinstance(ps, list):
-        logger.error(f"处方格式不匹配: order_sn={order_sn}, ps 必须是数组, actual_type={type(ps).__name__}")
-        raise ValueError(f"order_sn={order_sn}: ps 必须是数组")
     result = []
     for index, p in enumerate(ps, start=1):
         def invalid(reason: str) -> None:
@@ -621,7 +618,7 @@ def format_ps(ps: list[dict[str, Any]], *, order_sn: str = "") -> list[dict[str,
             "usage_type": usage_type,
             "drug_process_name": p.get("drug_process_name", ""),
             "dosage": p.get("dosage", ""),
-            "doctor_advice": p.get("doctor_advice", ""),
+            "doctor_advice": p.get("doctor_advice", "") or f"{p.get('usage_type')}, {p.get('decocting_method')}",
             "produce_merchant": p.get("drugstore_name", "")
         }
         # 解析西药结构

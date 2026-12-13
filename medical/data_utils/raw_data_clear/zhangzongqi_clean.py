@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from medical.schema.clear_record_basemodel import MergedVisits
 from medical.data_utils.structured_agent import StructuredAgent, TextExtractionAgent
-from medical.data_utils.clear_tool import extract_image, call_model
+from medical.data_utils.clear_tool import extract_image, call_model, build_record, convert_pdfs_to_images,discover_pdf_paths,read_existing_records, write_records_jsonl
+from medical.data_utils.structured_agent import AgentModelConfig, StructuredAgent, model_json_schema
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -43,7 +44,6 @@ MERGE_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/zhangzongqi_recor
 RECORD_RULES_PATH = PROJECT_ROOT / "medical/data_utils/prompts/record_clear.txt"
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
-from medical.data_utils.clear_tool import build_record
 
 
 def load_prompts(image_path: Path = PROMPT_PATH, merge_path: Path = MERGE_PROMPT_PATH) -> tuple[str, str]:
@@ -143,13 +143,6 @@ def parse_args() -> argparse.Namespace:
 
 
 async def run(args: argparse.Namespace) -> int:
-    from medical.data_utils.structured_agent import AgentModelConfig, StructuredAgent, model_json_schema
-    from medical.data_utils.raw_data_clear.piao_clean import (
-        convert_pdfs_to_images,
-        discover_pdf_paths,
-        read_existing_records,
-        write_records_jsonl,
-    )
 
     if args.concurrency < 1 or args.retries < 0 or args.timeout <= 0 or args.dpi < 1:
         raise ValueError("concurrency、timeout 和 dpi 必须为正数，retries 不能为负数")
@@ -273,7 +266,7 @@ def main() -> None:
 if __name__ == "__main__":
     """
     nohup caffeinate -i /Users/tangxueduo/anaconda3/envs/llama_factory/bin/python -u \
-  medical/data_utils/raw_data_clear/zhangzongqi_clean.py --limit 200 --reclean \
-  > medical/processed_data/doctor_168_张宗岐/zhang_clean_200.log 2>&1 < /dev/null &
+  medical/data_utils/raw_data_clear/zhangzongqi_clean.py --limit 300 --reclean \
+  > medical/processed_data/doctor_168_张宗岐/zhang_clean_300.log 2>&1 < /dev/null &
     """
     main()
