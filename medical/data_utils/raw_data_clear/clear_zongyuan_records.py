@@ -33,6 +33,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from medical.constants import DOCTORS_MAPPING  # noqa: E402
+from medical.data_utils.prescription_output import flatten_prescription  # noqa: E402
 from medical.data_utils.raw_data_clear.clear_xiqu_records import normalize_number, datetime_text
 
 
@@ -950,7 +951,7 @@ def phase2_build_prescriptions(rows: pd.DataFrame) -> list[OrderedDict[str, Any]
             OrderedDict(
                 drug_name=clean_cell(row.get("医院项目名称")),
                 drug_num=phase2_format_drug_num(row),
-                unit_name=clean_cell(row.get("计价单位")),
+                unit=clean_cell(row.get("计价单位")),
                 decoction_name="",
             )
             for row in prescription_rows
@@ -979,9 +980,10 @@ def phase2_build_prescriptions(rows: pd.DataFrame) -> list[OrderedDict[str, Any]
                 use_limit=use_limit,
                 doctor_advice="；".join(advice_values),
                 usage_desc=usage_desc,
-                prescription_items={"drugs": drugs},
+                drugs=drugs,
             )
         )
+        flatten_prescription(prescriptions[-1])
     return prescriptions
 
 

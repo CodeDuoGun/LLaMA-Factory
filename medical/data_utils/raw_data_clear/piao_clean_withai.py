@@ -87,9 +87,6 @@ def read_records(path: Path) -> tuple[list[str], dict[int, dict[str, Any]]]:
             raise ValueError(f"{path} 第 {number} 行不是合法 JSON") from exc
         if not isinstance(record, dict):
             raise ValueError(f"{path} 第 {number} 行必须是 JSON 对象")
-        patient_id = pdf_patient_id(record)
-        if patient_id:
-            record["patient_id"] = patient_id
         records[number] = record
     return lines, records
 
@@ -99,14 +96,20 @@ def order_sn(record: dict[str, Any]) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def pdf_patient_id(record: dict[str, Any]) -> str:
+def visit_context_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Use a temporary grouping key only for legacy records without a patient ID."""
+    patient_id = record.get("patient_id")
+    if patient_id is not None and str(patient_id).strip():
+        return record
     source_pdf = str(record.get("source_pdf") or "").strip()
     if source_pdf:
-        return Path(source_pdf).stem
-    match = re.match(r"^(.*)_(?:\d{4}-\d{2}-\d{2}|undated-\d+)$", order_sn(record))
-    if match:
-        return match.group(1)
-    return str(record.get("patient_id") or "").strip()
+        stem = Path(source_pdf).stem
+    else:
+        match = re.fullmatch(r"(.+)_(?:\d{4}-\d{2}-\d{2}|undated-\d+)", order_sn(record))
+        if not match:
+            return record
+        stem = match.group(1)
+    return {**record, "patient_id": f"pdf:{stem}"}
 
 
 class CleaningError(Exception):
@@ -195,7 +198,7 @@ async def run(args: argparse.Namespace) -> int:
             output_mode=StructuredOutputMode.JSON_OBJECT, validation_retries=1,
         ))
     stages = (agents[0], agents[1])
-    previous = build_previous_visit_contexts(records)
+    previous = build_previous_visit_contexts({n: visit_context_record(r) for n, r in records.items()})
     success_count = failure_count = 0
     for start in range(0, len(selected), args.batchsize):
         batch = selected[start : start + args.batchsize]
@@ -249,4 +252,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    """
+    PYTHONPATH=. python medical/data_utils/raw_data_clear/piao_clean_withai.py \
+  --input medical/processed_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
+  --reclean \
+  --batchsize 10 \
+  --limit 1
+    """
     main()

@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
 
 class DrugItem(BaseModel):
@@ -8,7 +8,10 @@ class DrugItem(BaseModel):
 
     drug_name: str = ""
     drug_num: str = ""
-    unit_name: str = ""
+    unit: str = Field(default="", validation_alias=AliasChoices("unit", "unit_name"))
+    max_use: str = ""
+    min_use: str = ""
+    decoction_name: str = ""
 
 
 class PrescriptionItem(BaseModel):
@@ -19,8 +22,27 @@ class PrescriptionItem(BaseModel):
     use_limit: str = ""
     doctor_advice: str = ""
     usage_desc: str = ""
-    prescription_items: dict[str, list[DrugItem]] = Field(default_factory=lambda: {"drugs": []})
-    
+    decocting_method: str = ""
+    dosage: str = ""
+    produce_merchant: str = ""
+    drugs: list[DrugItem] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_legacy_drugs(cls, value: Any) -> Any:
+        """Accept older merge responses without exposing nested fields in the schema."""
+        if not isinstance(value, dict):
+            return value
+        items = value.get("prescription_items")
+        if items is not None and not isinstance(items, dict):
+            raise ValueError("prescription_items 必须是对象")
+        for source, key in ((items or {}, "drugs"), (items or {}, "drugList"), (value, "drugs"), (value, "drugList")):
+            if key in source:
+                return {**value, "drugs": source[key]}
+        if summary := value.get("prescription_summary"):
+            return {**value, "drugs": [{"drug_name": summary}]}
+        return value
+
 
 class VisitItem(BaseModel):
     """Cleaned fields for exactly one encounter."""

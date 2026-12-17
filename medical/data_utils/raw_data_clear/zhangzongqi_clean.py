@@ -92,9 +92,9 @@ async def process_patient(
 
     extracted = await asyncio.gather(*(limited_extract(path) for path in images))
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / f"{patient_dir.name}_images.json").write_text(
-        json.dumps(extracted, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    # (output_dir / f"{patient_dir.name}_images.json").write_text(
+    #     json.dumps(extracted, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    # )
     logger.info(f"单图解析全部完成 patient={patient_dir.name} images={len(extracted)}，开始合并就诊窗口")
     async with semaphore:
         merged = await call_model(
@@ -106,17 +106,11 @@ async def process_patient(
         raise ValueError(f"合并结果必须为包含 items 数组的 JSON 对象: {patient_dir.name}")
     if any(not isinstance(item, dict) for item in merged["items"]):
         raise ValueError(f"items 中存在非对象: {patient_dir.name}")
-    records = [build_record(item, patient_dir.name, index) for index, item in enumerate(merged["items"], 1)]
     seen_order_sns: dict[str, int] = {}
-    for record in records:
-        base_order_sn = record["order_sn"]
-        seen_order_sns[base_order_sn] = seen_order_sns.get(base_order_sn, 0) + 1
-        if seen_order_sns[base_order_sn] > 1:
-            order_sn = f"{base_order_sn}_{seen_order_sns[base_order_sn]:03d}"
-            record["order_sn"] = order_sn
-            for index, prescription in enumerate(record["ps"], 1):
-                prescription["order_sn"] = order_sn
-                prescription["prescription_order_id"] = f"{order_sn}_p{index:02d}"
+    records = [
+        build_record(item, patient_dir.name, index, doctor_id=168, doctor_name="张宗岐", seen_order_sns=seen_order_sns)
+        for index, item in enumerate(merged["items"], 1)
+    ]
     logger.info(f"患者清洗完成 patient={patient_dir.name} images={len(images)} visits={len(records)}")
     return records
 

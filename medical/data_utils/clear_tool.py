@@ -15,9 +15,20 @@ import tempfile
 import shutil
 from PIL import Image
 import subprocess
-
+from medical.constants import COMPOUND_DRUGS
+from medical.data_utils.prescription_output import flatten_prescription
 import cv2
 import numpy as np
+from functools import lru_cache
+from threading import Lock
+import copy
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DRUG_MAPPING_PATH = PROJECT_ROOT / "medical/data/主药品_20261214.xlsx"
+UNMATCHED_DRUG_NAMES_PATH = PROJECT_ROOT / "medical/data/unmatched_drug_names.txt"
+_UNMATCHED_NAMES_LOCK = Lock()
+HEALTH_PRODUCT_DRUGS = frozenset({"参一胶囊", "益肺清化膏", "芪珍胶囊", "灵芝孢子粉"})
 
 PDF_SUFFIX = ".pdf"
 STRING_FIELDS = (
@@ -127,21 +138,34 @@ def normalize_drug_num(drug_num: str | int | float | None) -> str:
         return original_value
 
 
+_DOSE_PART = re.compile(
+    r"(各?[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟点\d.半]+)"
+    r"(毫克|千克|克|公斤|毫升|升|枚|个|粒|片|丸|包|袋|支|瓶|滴|根|条|只|朵|对|付|剂|钱|两|kg|mg|ml|g|l|s)?",
+    re.IGNORECASE,
+)
+
+
 def normalize_drug_dose(drug_num: Any, unit_name: Any) -> tuple[str, str]:
-    """拆分剂量内的明确单位，并复用数字标准化逻辑。"""
+    """拆分剂量和单位；区间及同单位的双剂量取右侧，保留分数和混合单位原文。"""
     value = unicodedata.normalize("NFKC", "" if drug_num is None else str(drug_num))
     value = re.sub(r"\s+", "", value)
-    match = re.fullmatch(
-        r"(各?[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟点\d.半]+)"
-        r"(毫克|千克|克|公斤|毫升|升|枚|个|粒|片|丸|包|袋|支|瓶|滴|根|条|只|朵|对|付|剂|钱|两|kg|mg|ml|g|l)",
-        value,
-        flags=re.IGNORECASE,
-    )
-    if match:
-        amount = normalize_drug_num(match.group(1))
-        if re.fullmatch(r"\d+(?:\.\d+)?", amount):
-            return amount, match.group(2)
-    return normalize_drug_num(drug_num), str(unit_name or "").strip() or "g"
+    default_unit = str(unit_name or "").strip()
+    parts = re.split(r"[-–—~至/]", value, maxsplit=1)
+    doses = []
+    for part in parts:
+        match = _DOSE_PART.fullmatch(part)
+        if not match or not re.fullmatch(r"\d+(?:\.\d+)?", amount := normalize_drug_num(match[1])):
+            return normalize_drug_num(drug_num), default_unit
+        doses.append((amount, match[2] or ""))
+    amount, unit = doses[-1]
+    if len(doses) == 2:
+        first_unit = doses[0][1]
+        if ("/" in value and not (first_unit and unit)) or (
+            first_unit and unit and first_unit.casefold() != unit.casefold()
+        ):
+            return str(drug_num), default_unit
+        unit = unit or first_unit
+    return amount, unit or default_unit
 
 
 def clinical_text(value: Any) -> str:
@@ -161,13 +185,17 @@ def normalize_is_first(value: Any) -> str:
     return {"初诊": "初诊", "复诊": "复诊", "1": "初诊", "0": "复诊"}.get(text, "")
 
 
-def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> dict[str, Any]:
-    """Map one merged visit onto the raw medical_records_ai.jsonl schema."""
+def build_record(
+    item: dict[str, Any], patient_name: str, visit_order: int, doctor_id: int, doctor_name: str,
+    *, order_prefix: str | None = None, seen_order_sns: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """
+    Map one merged visit onto the raw medical_records_ai.jsonl schema."""
     record = dict.fromkeys(STRING_FIELDS, "")
     record.update({field: [] for field in LIST_FIELDS})
     patient_id = int(patient_name) if patient_name.isascii() and patient_name.isdigit() else 0
     record.update(
-        {"user_info_id": None, "patient_id": patient_id, "patient_height": None, "patient_weight": None, "doctor_id": 0}
+        {"user_info_id": None, "patient_id": patient_id, "patient_height": None, "patient_weight": None, "doctor_id": doctor_id}
     )
     visit_date = clinical_text(item.get("see_doc_time"))
     date_match = re.search(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})", visit_date)
@@ -175,7 +203,12 @@ def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> d
         date_key = f"{date_match.group(1)}-{int(date_match.group(2)):02d}-{int(date_match.group(3)):02d}"
     else:
         date_key = f"1999-01-01"
-    order_sn = f"{patient_name}_{date_key}"
+    order_sn = f"{order_prefix if order_prefix is not None else patient_name}_{date_key}"
+    if seen_order_sns is not None:
+        count = seen_order_sns.get(order_sn, 0) + 1
+        seen_order_sns[order_sn] = count
+        if count > 1:
+            order_sn = f"{order_sn}_{count:03d}"
     record.update(
         {
             "order_sn": order_sn,
@@ -184,8 +217,8 @@ def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> d
             "start_time": visit_date,
             "stop_time": visit_date,
             "patient_name": patient_name,
-            "doctor_name": "张宗岐",
-            "doctor_id": 168
+            "doctor_name": doctor_name,
+            "doctor_id": doctor_id
         }
     )
     for field in VisitItem.model_fields:
@@ -197,24 +230,31 @@ def build_record(item: dict[str, Any], patient_name: str, visit_order: int) -> d
             record[field] = normalize_is_first(item.get(field))
         elif field == "patient_name":
             record[field] = clinical_text(item.get(field)) or patient_name
+        elif field == "patient_age":
+            age = item.get(field)
+            text = str(age) if type(age) in (int, float) else clinical_text(age)
+            match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:岁|y)?", unicodedata.normalize("NFKC", text), re.I)
+            record[field] = match[1] if match else text
         else:
             record[field] = clinical_text(item.get(field))
     record["doc_ass_stu_appeal"] = record["patient_appeal"]
-    record["ps"] = [
-        {"id": None, "prescription_order_id": f"{order_sn}_p{index:02d}", "order_sn": order_sn, **prescription}
-        for index, prescription in enumerate(item.get("ps", []), 1)
-    ]
-    for prescription in record["ps"]:
-        prescription_items = prescription.get("prescription_items") or {}
-        for drug in prescription_items.get("drugs", []):
-            amount, unit = normalize_drug_dose(drug.get("drug_num"), drug.get("unit_name"))
-            drug["drug_num"] = amount
-            drug["unit_name"] = unit
+    record["ps"] = []
+    for index, prescription in enumerate(item.get("ps") or [], start=1):
+        if not isinstance(prescription, dict):
+            raise ValueError(f"order_sn={order_sn} 第 {index} 张处方必须是对象")
+        record["ps"].append(
+            {
+                "id": None,
+                "prescription_order_id": f"{order_sn}_p{index:02d}",
+                "order_sn": order_sn,
+                **copy.deepcopy(prescription),
+            }
+        )
     record["is_old_medical_history"] = "是" if record["old_medical_history"] else ""
     for field in ("allergic", "personal", "family"):
         record[f"is_{field}_history"] = "是" if record[f"{field}_history"] else ""
     record["is_special"] = "是" if record["special_history"] else ""
-    return record
+    return postprocess_prescriptions(record)
 
 
 async def call_model(agent: StructuredAgent[Any], content: Any, retries: int) -> dict[str, Any]:
@@ -482,6 +522,8 @@ def read_existing_records(path: Path) -> list[dict[str, Any]]:
         record = json.loads(line)
         if not isinstance(record, dict):
             raise ValueError(f"JSONL 第 {line_number} 行不是对象: {path}")
+        for prescription in record.get("ps") or []:
+            flatten_prescription(prescription)
         records.append(record)
     return records
 
@@ -501,3 +543,135 @@ def write_records_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
         for record in records:
             stream.write(json.dumps(without_ai_fields(record), ensure_ascii=False) + "\n")
     temporary.replace(path)
+
+
+def _text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def clean_doctor_advice(prescription: dict[str, Any]) -> None:
+    """原地删除doctor_advice  None 内容，保留其他医嘱."""
+    advice = prescription.get("doctor_advice")
+    if isinstance(advice, str) and "None" in advice:
+        prescription["doctor_advice"] = advice.replace("None", "").strip()
+
+
+def normalize_special_drugs(prescription: dict[str, Any]) -> None:
+    """统一保健品所属处方类型，并修正炒三仙各的药名."""
+    for drug in prescription.get("drugs", []):
+        name = _text(drug.get("drug_name"))
+        if name in HEALTH_PRODUCT_DRUGS:
+            prescription["drug_process_name"] = "保健品"
+        elif name == "炒三仙各":
+            drug["drug_name"] = "炒三仙"
+        # TODO 不能解决其他各的名字问题
+
+
+
+def expand_handwritten_drugs(prescription: dict[str, Any], *, order_sn: str = "") -> None:
+    """原地展开已明确组成的手写药名，每味保留原剂量及其他药品字段."""
+    drugs = []
+    for drug in prescription.get("drugs", []):
+        drug_name = _text(drug.get("drug_name"))
+        names = COMPOUND_DRUGS.get(drug_name)
+        if names:
+            for name in names:
+                expanded = copy.deepcopy(drug)
+                expanded["drug_name"] = name
+                drugs.append(expanded)
+        else:
+            if drug_name in {"三仙", "四仙"}:
+                logger.warning(
+                    "手写处方药名缺少炒/焦，保留原值，请核对: order_sn=%s, drug_name=%s", order_sn, drug_name
+                )
+            drugs.append(drug)
+    prescription["drugs"] = drugs
+
+
+@lru_cache(maxsize=8)
+def _load_drug_name_mapping(path: Path) -> dict[str, str]:
+    """读取并缓存主药品映射，主名优先，重名别名取表中首次出现的主名."""
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    standard_names: set[str] = set()
+    aliases: dict[str, str] = {}
+    found_headers = False
+    try:
+        for sheet in workbook:
+            rows = sheet.iter_rows(values_only=True)
+            headers = [_text(value) for value in next(rows, ())]
+            if "药品名称" not in headers or "药品别名" not in headers:
+                continue
+            found_headers = True
+            name_index = headers.index("药品名称")
+            alias_index = headers.index("药品别名")
+            for row in rows:
+                name = _text(row[name_index])
+                if not name:
+                    continue
+                standard_names.add(name)
+                for alias in re.split(r"[、,，;；\r\n|/]+", _text(row[alias_index])):
+                    if alias := alias.strip():
+                        aliases.setdefault(alias, name)
+    finally:
+        workbook.close()
+    if not found_headers:
+        raise ValueError(f"药品映射表 {path} 缺少药品名称/药品别名列")
+    aliases.update({name: name for name in standard_names})
+    return aliases
+
+
+def map_offline_drug_names(
+    prescription: dict[str, Any], doctor_id: int, *, order_sn: str = "", mapping_path: Path = DEFAULT_DRUG_MAPPING_PATH
+) -> None:
+    """按药名去重，记录未匹配药名和首次出现的病历订单号."""
+
+    if _text(prescription.get("drug_process_name")) != "饮片" and doctor_id in (168, 677):
+        return
+    drugs = (prescription.get("prescription_items") or {}).get("drugs", prescription.get("drugs", []))
+    if not drugs:
+        return
+    mapping = _load_drug_name_mapping(Path(mapping_path))
+    unmatched = []
+    for drug in drugs:
+        name = _text(drug.get("drug_name"))
+        standard = mapping.get(name)
+        if standard is None:
+            if name:
+                unmatched.append(" ".join(name.splitlines()))
+        elif standard != name:
+            drug["drug_name"] = standard
+    if unmatched:
+        path = UNMATCHED_DRUG_NAMES_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _UNMATCHED_NAMES_LOCK, path.open("a+", encoding="utf-8") as file:
+            file.seek(0)
+            content = file.read()
+            known = {line.strip().rsplit(" ", 1)[0] for line in content.splitlines()}
+            new_names = [name for name in dict.fromkeys(unmatched) if name not in known]
+            if new_names:
+                logger.info(f"未匹配主药品{new_names}")
+                if content and not content.endswith("\n"):
+                    file.write("\n")
+                sn = _text(order_sn) or _text(prescription.get("order_sn"))
+                file.writelines(f"{name} {sn}\n" if sn else f"{name}\n" for name in new_names)
+
+
+def postprocess_prescriptions(record: dict[str, Any]) -> dict[str, Any]:
+    """Clean advice and normalize prescription names, doses, units and classifications."""
+    order_sn = str(record.get("order_sn") or "")
+    for prescription_index, prescription in enumerate(record.get("ps") or [], start=1):
+        if not isinstance(prescription, dict):
+            raise ValueError(f"order_sn={order_sn} 第 {prescription_index} 张处方必须是对象")
+        try:
+            flatten_prescription(prescription)
+        except ValueError as exc:
+            raise ValueError(f"order_sn={order_sn} 第 {prescription_index} 张处方: {exc}") from exc
+        clean_doctor_advice(prescription)
+        normalize_special_drugs(prescription)
+        for drug in prescription["drugs"]:
+            drug["drug_num"], drug["unit"] = normalize_drug_dose(drug["drug_num"], drug["unit"])
+        expand_handwritten_drugs(prescription, order_sn=order_sn)
+        map_offline_drug_names(prescription, record.get("doctor_id"), order_sn=order_sn)
+    return record

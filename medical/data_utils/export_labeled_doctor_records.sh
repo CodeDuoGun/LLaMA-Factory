@@ -80,7 +80,7 @@ PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "${RUNNER[@]}" "${AGENT_S
   --data-source mysql \
   --export-mode \
   --doctor-id "${DOCTOR_ID}" \
-  --export-status labeled \
+  --export-status initial_labeled \
   --export-doctor-name "${DOCTOR_NAME}" \
   --export-file-name medical_records_labeled.jsonl \
   --limit 0 \

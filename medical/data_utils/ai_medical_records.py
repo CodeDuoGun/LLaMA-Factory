@@ -22,6 +22,7 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 import traceback
 from medical.utils.log import logger
+from medical.data_utils.prescription_output import flatten_prescription
 from typing import TYPE_CHECKING, Any
 
 
@@ -61,7 +62,7 @@ DEFAULT_AI_OPERATOR = "AI"
 DEFAULT_HUMAN_OPERATOR = "HUMAN"
 DEFAULT_AI_PROCESSING_VERSION = "2026-07-28"
 DEFAULT_STATUS = "unprocessed"
-PROTECTED_IMPORT_STATUSES = frozenset({"labeld", "labeled", "initial_labeled", "deleted", "problem", "labeling"})
+PROTECTED_IMPORT_STATUSES = frozenset({"labeld", "labeled", "deleted", "problem", "labeling"})
 
 NAME_USE_LIMIT_ID_MAPPING = {
     "饮片": 1,
@@ -556,7 +557,7 @@ def format_drugs(
                         "drug_name": drug_name,
                         "drug_num": rounded_drug_num,
                         "origin_drug_num": origin_drug_num_float,
-                        "unit_name": "g",
+                        "unit_name": drug.get("unit_name", "g"), #  二期数据多了片，枚这种单位
                         "max_use": drug.get("max_use", ""),
                         "min_use": drug.get("min_use", ""),
                         "decoction_name": drug.get("decoction_name", ""),
@@ -588,10 +589,9 @@ def format_drugs(
         raise
     return result
 
+
 def format_ps(ps: list[dict[str, Any]], *, order_sn: str = "") -> list[dict[str, Any]]:
-    """格式化处方列表,用于es存储. 这个用于
-    不同drug_process_name , 获取药品明细的字段不同
-    """
+    """统一输出顶层 drugs；双份明细优先使用嵌套标注，原始处方按类型换算."""
     if ps is None or ps == []:
         return []
     result = []
@@ -603,6 +603,18 @@ def format_ps(ps: list[dict[str, Any]], *, order_sn: str = "") -> list[dict[str,
         if not isinstance(p, dict):
             invalid(f"处方必须是对象, actual_type={type(p).__name__}")
         items = p.get("prescription_items")
+        if "drugs" in p:
+            # 已格式化处方不重复换算；旧标注的嵌套明细即使为空也优先。
+            if items is not None and not isinstance(items, dict):
+                invalid("prescription_items 必须是对象")
+            drugs = (items or {}).get("drugs", p["drugs"])
+            if not isinstance(drugs, list) or any(not isinstance(drug, dict) for drug in drugs):
+                invalid("drugs 必须是对象数组")
+            formatted = {**p, "drugs": [drug.copy() for drug in drugs]}
+            formatted.pop("prescription_items", None)
+            flatten_prescription(formatted)
+            result.append(formatted)
+            continue
         if not isinstance(items, dict):
             invalid(f"prescription_items 必须是对象, actual_type={type(items).__name__}")
         drug_key = "drugs" if "drugs" in items else "drugList" if "drugList" in items else None
@@ -618,8 +630,10 @@ def format_ps(ps: list[dict[str, Any]], *, order_sn: str = "") -> list[dict[str,
             "usage_type": usage_type,
             "drug_process_name": p.get("drug_process_name", ""),
             "dosage": p.get("dosage", ""),
-            "doctor_advice": p.get("doctor_advice", "") or f"{p.get('usage_type')}, {p.get('decocting_method')}",
-            "produce_merchant": p.get("drugstore_name", "")
+            "doctor_advice": p.get("doctor_advice") or "",
+            "use_limit": p.get("use_limit", ""),
+            "decocting_method": p.get("decocting_method", ""),
+            "produce_merchant": p.get("produce_merchant", p.get("drugstore_name", "")),
         }
         # 解析西药结构
         if p.get("drug_process_name") in ("西药","保健品", "中成药"):
@@ -648,8 +662,7 @@ def format_ps(ps: list[dict[str, Any]], *, order_sn: str = "") -> list[dict[str,
             )
         else:
             invalid(f"不支持的药品类型={p.get('drug_process_name')}")
-        # 标注平台读取原始处方时使用 prescription_items.drugs。
-        format_p["prescription_items"] = {"drugs": format_p["drugs"]}
+        flatten_prescription(format_p)
         result.append(format_p)
 
     return result
