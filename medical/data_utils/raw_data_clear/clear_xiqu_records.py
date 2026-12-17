@@ -35,6 +35,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from medical.constants import DOCTORS_MAPPING  # noqa: E402
+from medical.data_utils.prescription_output import flatten_prescription  # noqa: E402
 
 
 DEFAULT_DATA_DIR = PROJECT_ROOT / "medical/data/二期西区"
@@ -516,7 +517,7 @@ def build_drug_entry(row: pd.Series) -> dict[str, Any]:
     return OrderedDict(
         drug_name=clean_text(row.get("项目名称")),
         drug_num=normalize_number(row.get(drug_num_column)),
-        unit_name=clean_text(row.get("单位")),
+        unit=clean_text(row.get("单位")),
         decoction_name="",
     )
 
@@ -554,9 +555,10 @@ def aggregate_prescriptions(rows: pd.DataFrame, treatment_plan: Any) -> list[dic
                 use_limit=build_use_limit(usage_desc),
                 doctor_advice=clean_text(treatment_plan),
                 usage_desc=usage_desc,
-                prescription_items={"drugs": drugs},
+                drugs=drugs,
             )
         )
+        flatten_prescription(result[-1])
     return result
 
 
@@ -569,6 +571,7 @@ def build_record(
 ) -> dict[str, Any]:
     visit_time = datetime_text(row.get("时间"))
     complaint = clean_text(row.get("主诉"))
+    # 西区体格检查和辅助检查数据需要合并到现病史中，作为原始病历最终的现病史
     history_parts = []
     for label, column in (("现病史", "现病史"), ("体格检查", "体格检查"), ("辅助检查", "辅助检查")):
         value = clean_text(row.get(column))

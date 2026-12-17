@@ -24,20 +24,26 @@ import os
 import re
 import traceback
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 from medical.data_utils.structured_agent import TextExtractionAgent
-
+from medical.utils.log import logger  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if __package__ in (None, ""):
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from medical.schema.clear_record_basemodel import MergedVisits
-from medical.data_utils.clear_tool import build_record, discover_pdf_paths, call_model, extract_image, convert_pdfs_to_images
-from medical.utils.log import logger  # noqa: E402
-from medical.data_utils.clear_tool import normalize_drug_num
+from medical.data_utils.clear_tool import (
+    build_record,
+    call_model,
+    convert_pdfs_to_images,
+    discover_pdf_paths,
+    extract_image,
+    read_existing_records,
+    write_records_jsonl,
+)
+
 
 
 DEFAULT_INPUT = PROJECT_ROOT / "medical/data/二期南区/doctor_677_朴炳奎"
@@ -45,31 +51,7 @@ DEFAULT_OUTPUT = PROJECT_ROOT / "medical/processed_data/doctor_677_朴炳奎"
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 PIAO_IMAGE_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/piao_recordimg_clean.txt"
 PIAO_MERGE_PROMPT_PATH = PROJECT_ROOT / "medical/data_utils/prompts/piao_record_merge_clean.txt"
-COMPOUND_DRUGS = {
-    "炒三仙": ("炒山楂", "炒神曲", "炒麦芽"),
-    "焦三仙": ("焦山楂", "焦神曲", "焦麦芽"),
-    "焦四仙": ("焦山楂", "焦神曲", "焦麦芽", "焦槟榔"),
-    "谷麦芽": ("谷芽", "麦芽"),
-    "炒谷麦芽": ("炒谷芽", "炒麦芽"),
-    "桃红": ("桃仁", "红花"),
-    "桃杏仁": ("桃仁", "杏仁"),
-    "二冬": ("天冬", "麦冬"),
-    "生熟地": ("生地黄", "熟地黄"),
-    "乳没": ("乳香", "没药"),
-    "醋乳没": ("醋乳香", "醋没药"),
-    "青陈皮": ("青皮", "陈皮"),
-    "羌独活": ("羌活", "独活"),
-    "姜枣": ("生姜", "大枣"),
-    "茅芦根": ("白茅根", "芦根"),
-    "芦茅根": ("白茅根", "芦根"),
-    "赤白芍": ("赤芍", "白芍"),
-    "苍白术": ("苍术", "白术"),
-    "炒苍白术": ("炒苍术", "炒白术"),
-}
-HEALTH_PRODUCT_DRUGS = frozenset({"参一胶囊", "益肺清化膏", "芪珍胶囊"})
-HERBAL_PRESCRIPTION_TYPES = frozenset(
-    {"饮片", "颗粒", "膏方", "粉剂", "水丸", "蜜丸", "水蜜丸", "小蜜丸", "浓缩丸", "糊丸", "机丸"}
-)
+
 CHINESE_NUMERAL_TRANSLATION = str.maketrans(
     "壹贰貳叁參肆伍陆陸柒捌玖拾佰仟萬億〇",
     "一二二三三四五六六七八九十百千万亿零",
@@ -98,67 +80,17 @@ def record_belongs_to_pdf(record: dict[str, Any], pdf_path: Path) -> bool:
     return order_sn.startswith(current_prefix) or order_sn.startswith(legacy_prefix)
 
 
-def fill_missing_herbal_units(record: dict[str, Any]) -> dict[str, Any]:
-    """Default missing herbal drug units to grams without changing other fields."""
-    for prescription in record.get("ps") or []:
-        if prescription.get("drug_process_name") not in HERBAL_PRESCRIPTION_TYPES:
-            continue
-        items = prescription.get("prescription_items")
-        if not isinstance(items, dict) or not isinstance(items.get("drugs"), list):
-            continue
-        for drug in items["drugs"]:
-            if isinstance(drug, dict) and not str(drug.get("unit_name") or "").strip():
-                drug["unit_name"] = "g"
-    return record
-
-
-def postprocess_prescriptions(record: dict[str, Any]) -> dict[str, Any]:
-    """Expand drug names and normalize prescription metadata."""
-    for prescription in record.get("ps") or []:
-        items = prescription.get("prescription_items")
-        if not isinstance(items, dict) or not isinstance(items.get("drugs"), list):
-            continue
-        print(f"items: {items}")
-        drugs = []
-        for drug in items.get("drugs", []):
-            if not isinstance(drug, dict):
-                drugs.append(drug)
-                continue
-            name = str(drug.get("drug_name") or "").strip()
-            names = COMPOUND_DRUGS.get(name)
-            amount = normalize_drug_num(drug.get("drug_num"))
-            if name in HEALTH_PRODUCT_DRUGS:
-                prescription["drug_process_name"] = "保健品"
-            if names:
-                drugs.extend({**drug, "drug_name": part, "drug_num": amount} for part in names)
-            else:
-                drugs.append({**drug, "drug_num": amount})
-        items["drugs"] = drugs
-    return fill_missing_herbal_units(record)
-
-
 def make_record(item: dict[str, Any], source_pdf: Path, visit_order: int, doctor_name: str) -> dict[str, Any]:
     """Map one structured visit to the existing schema using PDF name and visit date as its order number."""
     record = {
         key: value
-        for key, value in build_record(item, "", visit_order).items()
+        for key, value in build_record(
+            item, "", visit_order, doctor_id=677, doctor_name=doctor_name, order_prefix=source_pdf.stem
+        ).items()
         if not key.startswith("ai_")
     }
-    visit_date = str(record.get("see_doc_time") or "").strip()
-    date_match = re.search(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})", visit_date)
-    if date_match:
-        date_key = f"{date_match.group(1)}-{int(date_match.group(2)):02d}-{int(date_match.group(3)):02d}"
-    else:
-        date_key = "1999-01-01"
-    order_sn = f"{source_pdf.stem}_{date_key}"
     record["patient_id"] = source_pdf.stem
-    record["order_sn"] = order_sn
-    record["doctor_name"] = doctor_name
-    record["doctor_id"] = 677 
-    for prescription_index, prescription in enumerate(record["ps"], start=1):
-        prescription["order_sn"] = order_sn
-        prescription["prescription_order_id"] = f"{order_sn}_p{prescription_index:02d}"
-    return postprocess_prescriptions(record)
+    return record
 
 
 def parse_args() -> argparse.Namespace:
