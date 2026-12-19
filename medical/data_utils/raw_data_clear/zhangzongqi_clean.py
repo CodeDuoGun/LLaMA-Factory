@@ -259,8 +259,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     """
-    nohup caffeinate -i /Users/tangxueduo/anaconda3/envs/llama_factory/bin/python -u \
-  medical/data_utils/raw_data_clear/zhangzongqi_clean.py --limit 300 --reclean \
-  > medical/processed_data/doctor_168_张宗岐/zhang_clean_300.log 2>&1 < /dev/null &
+    nohup caffeinate -i /Users/tangxueduo/anaconda3/envs/llamafactory/bin/python -u \
+  medical/data_utils/raw_data_clear/zhangzongqi_clean.py --limit 600 \
+  > medical/processed_data/doctor_168_张宗岐/zhang_clean.log 2>&1 < /dev/null &
     """
     main()
