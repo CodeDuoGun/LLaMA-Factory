@@ -44,7 +44,7 @@ from medical.data_utils.clear_tool import (clean_doctor_advice,
     map_offline_drug_names
     ) 
 from medical.utils.log import logger
-from medical.data_utils.prescription_output import flatten_prescription
+from medical.data_utils.prescription_output import assign_prescription_order_ids, flatten_prescription
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -294,6 +294,7 @@ def format_handwritten_prescriptions(ps: Any, *, order_sn: str, doctor_id: int) 
         map_offline_drug_names(cleaned, doctor_id=doctor_id, order_sn=order_sn)
 
         result.append(cleaned)
+    assign_prescription_order_ids(result)
     return result
 
 
@@ -556,6 +557,10 @@ def load_file_updates(path: Path, doctor_ids: set[str] | None) -> list[Prescript
         seen.add(key)
         if not isinstance(record.get("ps"), list):
             raise ValueError(f"{path} 第 {position} 条记录的 ps 必须是数组")
+        for prescription in record["ps"]:
+            if not isinstance(prescription, dict):
+                raise ValueError(f"{path} 第 {position} 条记录的处方必须是对象")
+        assign_prescription_order_ids(record["ps"])
         updates.append(PrescriptionUpdate(key, record["doctor_id"], key[1], record["ps"], path, path))
     if not updates:
         raise ValueError(f"{path} 没有符合条件的待更新记录")
@@ -605,9 +610,9 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   --yes
 
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
-  --output-file medical/labeled_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
-  --doctor-id 677 \
+  --input-file medical/labeled_data/doctor_127_冯春祥/medical_records_labeled.jsonl \
+  --output-file mmedical/labeled_data/doctor_127_冯春祥/medical_records_labeled.jsonl \
+  --doctor-id 127 \
   --yes
     
 

@@ -12,7 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""从 problem_data 筛选空治则治法。默认仅本地统计，--apply 才生成并更新标注表。"""
+"""为疑惑病历补全缺失的 AI 治则治法。
+
+默认只扫描 medical/problem_data 下的医生目录，筛选 status 为 problem 且
+ai_treatment_principle 为空的病历，按标注表 id 去重后统计，不调用模型或查询数据库。
+
+指定 --apply 后，根据本地病历生成治则治法。仅当标注表中的病历标识仍匹配、
+状态仍为 problem 且治则治法仍为空时，才写入 ai_treatment_principle 并将
+status 改为 unprocessed。两种模式都不会改写本地 JSONL 文件。
+"""
 
 import argparse
 import asyncio
@@ -114,6 +122,7 @@ def candidates(directory: Path, doctors: list[int] | None) -> list[dict[str, Any
 
 
 async def process(manager: Any, agent: Any, records: list[dict[str, Any]], concurrency: int) -> int:
+    """分批并发生成治则治法，逐条提交更新。生成或写入失败时返回 1，仅跳过记录不算失败。"""
     from langchain_core.messages import HumanMessage
     from sqlalchemy import and_, select, update
 
@@ -122,6 +131,7 @@ async def process(manager: Any, agent: Any, records: list[dict[str, Any]], concu
         raise ValueError("标注表必须以 id 为唯一主键")
 
     def eligible(record: dict[str, Any]) -> Any:
+        """查询和更新共用同一组条件，防止过期的本地导出数据覆盖库中已有标注。"""
         return and_(
             *(table.c[key] == record[key] for key in KEYS),
             table.c.status == "problem",
@@ -129,6 +139,7 @@ async def process(manager: Any, agent: Any, records: list[dict[str, Any]], concu
         )
 
     async def generate(record: dict[str, Any]) -> str:
+        """用本地病历构建模型输入，提取非空的 treatment_principle 供写入 AI 字段。"""
         context = build_context(record) + "\n本次仅返回 treatment_principle 字段，其余字段无需输出。"
         response = await agent.ainvoke([HumanMessage(content=context)])
         value = response.output.treatment_principle.strip()
@@ -146,6 +157,7 @@ async def process(manager: Any, agent: Any, records: list[dict[str, Any]], concu
                     continue
                 batch.append(record)
 
+        # 先释放查询连接再等待模型。单条生成失败时，仍处理同批其他病历的结果。
         results = await asyncio.gather(*(generate(row) for row in batch), return_exceptions=True)
         for record, result in zip(batch, results, strict=True):
             if isinstance(result, Exception):
@@ -162,6 +174,7 @@ async def process(manager: Any, agent: Any, records: list[dict[str, Any]], concu
                     if count not in (0, 1):
                         raise RuntimeError("更新行数异常")
                 updated += count
+                # 预查通过后若病历已被修改而不再符合条件，更新行数为 0，计为跳过。
                 skipped += 1 - count
             except Exception as exc:
                 failed += 1
@@ -183,6 +196,7 @@ def main() -> None:
     if args.concurrency < 1 or (args.limit is not None and args.limit < 1) or args.timeout <= 0 or args.retries < 0:
         parser.error("并发数、数量上限和超时必须为正，重试次数不能为负")
 
+    # --limit 限制去重后的本地候选总数，数据库复核时跳过的记录不会补选。
     records = candidates(ROOT / "medical/problem_data", args.doctor_id)[: args.limit]
     print(f"本次本地候选 {len(records)} 条")
     if not args.apply or not records:

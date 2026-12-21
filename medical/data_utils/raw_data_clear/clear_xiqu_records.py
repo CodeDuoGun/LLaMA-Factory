@@ -36,7 +36,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from medical.constants import DOCTORS_MAPPING  # noqa: E402
-from medical.data_utils.prescription_output import flatten_prescription  # noqa: E402
+from medical.data_utils.prescription_output import assign_prescription_order_ids, flatten_prescription  # noqa: E402
 
 
 DEFAULT_DATA_DIR = PROJECT_ROOT / "medical/data/二期西区"
@@ -579,6 +579,7 @@ def aggregate_prescriptions(rows: pd.DataFrame, treatment_plan: Any) -> list[dic
             )
         )
         flatten_prescription(result[-1])
+    assign_prescription_order_ids(result)
     return result
 
 

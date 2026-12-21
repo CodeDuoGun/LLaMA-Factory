@@ -122,7 +122,7 @@ PYTHONPATH=. python -m medical.data_utils.import_ai_medical_records import \
 # 原始病历写入
     批量写入某医生数据到
 PYTHONPATH=. python -m medical.data_utils.import_ai_medical_records import \
-  --input medical/processed_data/doctor_168_张宗岐/medical_records_ai.jsonl \
+  --input medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl\
   --batch-size 100 \
   --allow-no-ai
     """

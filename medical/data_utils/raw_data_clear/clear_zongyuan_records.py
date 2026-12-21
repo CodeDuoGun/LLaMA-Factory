@@ -33,7 +33,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from medical.constants import DOCTORS_MAPPING  # noqa: E402
-from medical.data_utils.prescription_output import flatten_prescription  # noqa: E402
+from medical.data_utils.prescription_output import assign_prescription_order_ids, flatten_prescription  # noqa: E402
 from medical.data_utils.raw_data_clear.clear_xiqu_records import datetime_text, herbal_dose_grams, normalize_number
 
 
@@ -460,6 +460,7 @@ def aggregate_prescriptions(
             else:
                 prescriptions.append(build_prescription_item(fee_category, rows))
 
+        assign_prescription_order_ids(prescriptions)
         prescription_map[inquiry_id] = {
             "prescriptions": prescriptions,
             "categories": list(
@@ -970,7 +971,7 @@ def phase2_build_prescriptions(rows: pd.DataFrame) -> list[OrderedDict[str, Any]
                 drugs.append(OrderedDict(drug_name=name, drug_num=amount, unit=unit, decoction_name=""))
         if not drugs:
             continue
-        prescription_order_id = "" if str(rx_group_id).startswith("__row_") else clean_cell(rx_group_id)
+        prescription_order_id = clean_cell(prescription_rows[0].get("处方号"))
         usage_desc, use_limit = phase2_build_usage_fields(prescription_rows)
         usage_type, decocting_method = prescription_usage_methods(prescription_rows)
         advice_values = list(
@@ -995,6 +996,7 @@ def phase2_build_prescriptions(rows: pd.DataFrame) -> list[OrderedDict[str, Any]
             )
         )
         flatten_prescription(prescriptions[-1])
+    assign_prescription_order_ids(prescriptions)
     return prescriptions
 
 

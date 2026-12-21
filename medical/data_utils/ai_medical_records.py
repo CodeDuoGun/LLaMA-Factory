@@ -22,7 +22,7 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 import traceback
 from medical.utils.log import logger
-from medical.data_utils.prescription_output import flatten_prescription
+from medical.data_utils.prescription_output import assign_prescription_order_ids, flatten_prescription
 from typing import TYPE_CHECKING, Any
 
 
@@ -627,6 +627,7 @@ def format_ps(ps: list[dict[str, Any]], *, order_sn: str = "") -> list[dict[str,
             invalid(f"prescription_items.{drug_key} 中的药品必须是对象")
         usage_type = p.get("usage_type", "")
         format_p = {
+            "prescription_order_id": p.get("prescription_order_id", ""),
             "usage_type": usage_type,
             "drug_process_name": p.get("drug_process_name", ""),
             "dosage": p.get("dosage", ""),
@@ -664,6 +665,7 @@ def format_ps(ps: list[dict[str, Any]], *, order_sn: str = "") -> list[dict[str,
             invalid(f"不支持的药品类型={p.get('drug_process_name')}")
         flatten_prescription(format_p)
         result.append(format_p)
+    assign_prescription_order_ids(result)
 
     return result
 

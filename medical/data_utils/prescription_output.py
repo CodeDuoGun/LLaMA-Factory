@@ -17,8 +17,31 @@
 from typing import Any
 
 
+def ensure_prescription_order_id(prescription: dict[str, Any]) -> None:
+    """直接解析十进制处方号，避免长整数经过浮点数丢失精度。"""
+    value = str(prescription.get("prescription_order_id") or "").strip()
+    if value.endswith(".0"):
+        value = value[:-2]
+    prescription["prescription_order_id"] = int(value) if value.isdecimal() else 0
+
+
+def assign_prescription_order_ids(prescriptions: list[dict[str, Any]]) -> None:
+    """按病历为缺号处方从 0 递增编号，跳过已存在的正整数处方号。"""
+    for ps in prescriptions:
+        ensure_prescription_order_id(ps)
+    used = {ps["prescription_order_id"] for ps in prescriptions if ps["prescription_order_id"]}
+    number = 0
+    for ps in prescriptions:
+        if not ps["prescription_order_id"]:
+            while number in used:
+                number += 1
+            ps["prescription_order_id"] = number
+            number += 1
+
+
 def ensure_prescription_fields(prescription: dict[str, Any]) -> None:
     """Fill missing prescription metadata without inventing instructions."""
+    ensure_prescription_order_id(prescription)
     method = prescription.get("decocting_method")
     prescription["decocting_method"] = "" if method is None else str(method)
     for field in ("usage_type", "drug_process_name", "usage_desc", "use_limit", "doctor_advice", "produce_merchant"):
