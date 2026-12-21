@@ -19,7 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/medical/labeled_data}"
 CONDA_BIN="${CONDA_BIN:-$(command -v conda || true)}"
-CONDA_ENV="${CONDA_ENV:-llamafactory}"
+CONDA_ENV="${CONDA_ENV:-llama_factory}"
 AGENT_SCRIPT="${SCRIPT_DIR}/online_record_processor.py"
 
 usage() {
@@ -80,7 +80,7 @@ PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "${RUNNER[@]}" "${AGENT_S
   --data-source mysql \
   --export-mode \
   --doctor-id "${DOCTOR_ID}" \
-  --export-status initial_labeled \
+  --export-status labeled \
   --export-doctor-name "${DOCTOR_NAME}" \
   --export-file-name medical_records_labeled.jsonl \
   --limit 0 \

@@ -159,16 +159,20 @@ async def run(args: argparse.Namespace) -> int:
         if missing:
             raise ValueError(f"未找到指定的 order_sn（{len(missing)} 个）")
     selected = []
+    skipped = 0
     for number, record in records.items():
         if not rerun_all:
             if requested and order_sn(record) not in requested:
                 continue
-            if not requested and any(field.startswith("ai_") for field in record):
+            if not requested and str(record.get("ai_patient_appeal") or "").strip():
+                skipped += 1
                 continue
-        selected.append(number)
-        if len(selected) == args.limit:
-            break
-    print(f"病历共 {len(records)} 条，本次处理 {len(selected)} 条", flush=True)
+        if args.limit is None or len(selected) < args.limit:
+            selected.append(number)
+    summary = f"病历共 {len(records)} 条"
+    if not reclean:
+        summary += f"，因 ai_patient_appeal 非空跳过 {skipped} 条"
+    print(f"{summary}，本次处理 {len(selected)} 条", flush=True)
     if not selected:
         return 0
     if not args.api_key:
