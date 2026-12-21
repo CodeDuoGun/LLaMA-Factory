@@ -116,7 +116,7 @@ def main() -> None:
     args = build_parser().parse_args()
     """
 PYTHONPATH=. python -m medical.data_utils.import_ai_medical_records import \
-  --input medical/processed_data/doctor_677_朴炳奎/medical_records_ai.jsonl \
+  --input medical/processed_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
   --batch-size 100 \
   --allow-no-ai
 # 原始病历写入

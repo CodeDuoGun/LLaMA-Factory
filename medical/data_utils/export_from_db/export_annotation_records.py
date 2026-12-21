@@ -97,4 +97,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    """
+    python medical/data_utils/export_from_db/export_annotation_records.py \
+  --doctor-id 43 97 \
+  --status problem unprocessed
+    """
     main()

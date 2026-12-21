@@ -257,6 +257,6 @@ if __name__ == "__main__":
   --input medical/processed_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
   --reclean \
   --batchsize 10 \
-  --limit 1
+  --limit 100
     """
     main()
