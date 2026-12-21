@@ -34,7 +34,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from medical.constants import DOCTORS_MAPPING  # noqa: E402
 from medical.data_utils.prescription_output import flatten_prescription  # noqa: E402
-from medical.data_utils.raw_data_clear.clear_xiqu_records import normalize_number, datetime_text
+from medical.data_utils.raw_data_clear.clear_xiqu_records import datetime_text, herbal_dose_grams, normalize_number
 
 
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "medical/processed_data"
@@ -868,7 +868,7 @@ def phase2_format_patient_id(value: Any) -> int | None:
     return int(number) if number.is_integer() else None
 
 
-def phase2_format_drug_num(row: pd.Series) -> str:
+def phase2_original_drug_num(row: pd.Series) -> str:
     """按数量/剂数计算每剂药量；缺字段时保留现有数量或剂数。"""
     quantity = to_number(row.get("数量"))
     dose_count = to_number(row.get("剂数"))
@@ -879,6 +879,21 @@ def phase2_format_drug_num(row: pd.Series) -> str:
     if dose_count is not None:
         return format_number(dose_count)
     return ""
+
+
+def phase2_drug_dose(row: pd.Series) -> tuple[str, str]:
+    """总院中药按规格克数 × 数量 ÷ 剂数换算，缺少有效依据时沿用原值。"""
+    unit = clean_cell(row.get("计价单位"))
+    if clean_cell(row.get("费用类别")) == "中药费" and unit.lower() not in {"", "g", "克"}:
+        count = to_number(row.get("剂数"))
+        total = herbal_dose_grams(clean_cell(row.get("规格")), normalize_number(row.get("数量")))
+        if total is not None and count and count > 0 and count != float("inf"):
+            return format_number(float(total) / count), "g"
+    return phase2_original_drug_num(row), unit
+
+
+def phase2_format_drug_num(row: pd.Series) -> str:
+    return phase2_drug_dose(row)[0]
 
 
 def phase2_frequency_count(value: Any) -> str:
@@ -947,16 +962,12 @@ def phase2_build_prescriptions(rows: pd.DataFrame) -> list[OrderedDict[str, Any]
         ["_rx_group_id", "_settlement_date"], sort=False, dropna=False
     ):
         prescription_rows = [row for _, row in group.iterrows()]
-        drugs = [
-            OrderedDict(
-                drug_name=clean_cell(row.get("医院项目名称")),
-                drug_num=phase2_format_drug_num(row),
-                unit=clean_cell(row.get("计价单位")),
-                decoction_name="",
-            )
-            for row in prescription_rows
-            if clean_cell(row.get("医院项目名称"))
-        ]
+        drugs = []
+        for row in prescription_rows:
+            name = clean_cell(row.get("医院项目名称"))
+            if name:
+                amount, unit = phase2_drug_dose(row)
+                drugs.append(OrderedDict(drug_name=name, drug_num=amount, unit=unit, decoction_name=""))
         if not drugs:
             continue
         prescription_order_id = "" if str(rx_group_id).startswith("__row_") else clean_cell(rx_group_id)

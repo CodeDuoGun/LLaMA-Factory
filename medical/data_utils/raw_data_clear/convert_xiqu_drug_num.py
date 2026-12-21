@@ -16,23 +16,12 @@
 
 import argparse
 import json
-import re
 import tempfile
 from collections import Counter, defaultdict
-from decimal import Decimal
 from pathlib import Path
 
 from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu
 from medical.data_utils.raw_data_clear.reprocess_xiqu_order_sn import replace_top_level_field
-
-
-def grams(spec: str, amount: str) -> Decimal | None:
-    """只接受明确的克数，排除 mg、kg 和多个克数。"""
-    matches = re.findall(r"(?<![\d.,+\-/])(\d+(?:\.\d+)?)\s*g(?![a-z])", spec, re.I)
-    if len(matches) != 1 or not re.fullmatch(r"\d+(?:\.\d+)?", amount):
-        return None
-    result = Decimal(matches[0]) * Decimal(amount)
-    return result if result > 0 else None
 
 
 def herbal_items(record):
@@ -77,7 +66,7 @@ def convert_file(path: Path, source_dir: Path, dry_run: bool) -> None:
         for _, row in rows.iterrows():
             amount = xiqu.normalize_number(row["单量"])
             key = (row["_drug_process_name"], xiqu.clean_text(row["项目名称"]), xiqu.clean_text(row["单位"]), amount)
-            doses[key].add(grams(xiqu.clean_text(row["规格"]), amount))
+            doses[key].add(xiqu.herbal_dose_grams(xiqu.clean_text(row["规格"]), amount))
 
         changed = False
         for process, drug, field in items:
@@ -103,6 +92,11 @@ def convert_file(path: Path, source_dir: Path, dry_run: bool) -> None:
             lines[i] = replace_top_level_field(line, "ps", record["ps"])
             stats["变更病历"] += 1
 
+    write_conversion(path, original, lines, stats, dry_run)
+
+
+def write_conversion(path: Path, original: bytes, lines: list[str], stats: Counter, dry_run: bool) -> None:
+    """预览或备份并原子替换已换算的标注文件。"""
     print(path, "预览" if dry_run else "处理统计", dict(stats))
     if dry_run or not stats["变更病历"]:
         return
@@ -130,4 +124,15 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    """
+    处理单个医生的仅处理中草药饮片和颗粒，drug_num
+    PYTHONPATH=. python -m medical.data_utils.raw_data_clear.convert_xiqu_drug_num \
+  --input medical/labeled_data/doctor_181_史大卓
+
+   处理多个医生的仅处理中草药饮片和颗粒，drug_num 
+    PYTHONPATH=. python -m medical.data_utils.raw_data_clear.convert_xiqu_drug_num \
+  --input medical/labeled_data/doctor_*
+  
+   添加 --dry-run 可以只预览统计结果，不写回文件
+    """
     main()

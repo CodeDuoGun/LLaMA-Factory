@@ -24,6 +24,7 @@ import stat
 import sys
 import tempfile
 from collections import Counter, OrderedDict, defaultdict
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -510,14 +511,33 @@ def select_prescriptions_for_record(
     return candidates.copy()
 
 
+def herbal_dose_grams(spec: str, amount: str) -> Decimal | None:
+    """仅在规格包含明确的单个克数时换算单量。"""
+    if re.search(r"\d\s*[-~～至/]\s*\d", spec):
+        return None
+    matches = re.findall(r"(?<![\d.,+\-/])(\d+(?:\.\d+)?)\s*g(?![a-z])", spec, re.I)
+    if len(matches) != 1 or not re.fullmatch(r"\d+(?:\.\d+)?", amount):
+        return None
+    result = Decimal(matches[0]) * Decimal(amount)
+    return result if result > 0 else None
+
+
 def build_drug_entry(row: pd.Series) -> dict[str, Any]:
-    """根据费用类别选择处方数量列，单位统一取处方表的“单位”列。"""
+    """中草药饮片和颗粒按规格换算为克，无法换算时保留原单量和单位。"""
     category = clean_text(row.get("_category"))
     drug_num_column = "数量" if category in COUNT_BASED_CATEGORIES else "单量"
+    drug_num = normalize_number(row.get(drug_num_column))
+    unit = clean_text(row.get("单位"))
+    process = clean_text(row.get("_drug_process_name")) or DRUG_PROCESS_NAMES.get(category)
+    if category in HERBAL_CATEGORIES and process in {"饮片", "颗粒"} and unit.lower() not in {"", "g", "克"}:
+        grams = herbal_dose_grams(clean_text(row.get("规格")), drug_num)
+        if grams is not None:
+            drug_num = format(grams.normalize(), "f")
+            unit = "g"
     return OrderedDict(
         drug_name=clean_text(row.get("项目名称")),
-        drug_num=normalize_number(row.get(drug_num_column)),
-        unit=clean_text(row.get("单位")),
+        drug_num=drug_num,
+        unit=unit,
         decoction_name="",
     )
 

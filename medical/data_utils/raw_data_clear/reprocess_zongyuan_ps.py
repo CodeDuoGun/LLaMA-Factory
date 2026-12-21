@@ -72,6 +72,21 @@ def read_target_prescriptions(path: Path, encounter_ids: set[str]) -> pd.DataFra
     return zy.prepare_phase2_prescription_data(pd.DataFrame(values, columns=columns))
 
 
+def encounter_mapping(record_file: Path, keys: set[tuple[str, str]]) -> dict[tuple[str, str], set[str]]:
+    """按病人ID和病历ID查找有正文的就诊记录。"""
+    source = zy.read_phase2_excel_all_sheets(record_file)
+    zy.require_columns(source, zy.PHASE2_RECORD_REQUIRED_COLUMNS, record_file)
+    mapping = defaultdict(set)
+    for _, row in source.iterrows():
+        key = (zy.normalize_id(row.get("病人ID")), zy.normalize_id(row.get("病历ID")))
+        if key not in keys or not zy.clean_body_text(row.get("正文")):
+            continue
+        encounter = zy.normalize_id(row.get("就诊ID"))
+        if encounter:
+            mapping[key].add(encounter)
+    return mapping
+
+
 def prepare_file(path: Path, record_file: Path, prescription_file: Path) -> tuple[bytes, bytes, int, int]:
     """Resolve each exact patient/order pair through source medical-record ID to encounter ID."""
     original = path.read_bytes()
@@ -84,16 +99,7 @@ def prepare_file(path: Path, record_file: Path, prescription_file: Path) -> tupl
             raise ValueError(f"{path}:{i + 1} patient_id/order_sn 重复: {key}")
         keys.add(key)
 
-    source = zy.read_phase2_excel_all_sheets(record_file)
-    zy.require_columns(source, zy.PHASE2_RECORD_REQUIRED_COLUMNS, record_file)
-    mapping = defaultdict(set)
-    for _, row in source.iterrows():
-        key = (zy.normalize_id(row.get("病人ID")), zy.normalize_id(row.get("病历ID")))
-        if key not in keys or not zy.clean_body_text(row.get("正文")):
-            continue
-        encounter = zy.normalize_id(row.get("就诊ID"))
-        if encounter:
-            mapping[key].add(encounter)
+    mapping = encounter_mapping(record_file, keys)
     invalid = [key for key in keys if len(mapping[key]) != 1]
     if invalid:
         raise ValueError(f"{path}: {len(invalid)} 条患者/病历ID无法唯一匹配源病历，示例 {invalid[:5]}")
