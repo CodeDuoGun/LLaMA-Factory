@@ -127,7 +127,7 @@ if __name__ == "__main__":
     """
     处理单个医生的仅处理中草药饮片和颗粒，drug_num
     PYTHONPATH=. python -m medical.data_utils.raw_data_clear.convert_xiqu_drug_num \
-  --input medical/labeled_data/doctor_181_史大卓
+  --input medical/labeled_data/doctor_177_张文彭/medical_records_labeled.jsonl
 
    处理多个医生的仅处理中草药饮片和颗粒，drug_num 
     PYTHONPATH=. python -m medical.data_utils.raw_data_clear.convert_xiqu_drug_num \

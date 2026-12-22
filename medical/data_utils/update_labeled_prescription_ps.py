@@ -610,9 +610,9 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   --yes
 
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_127_冯春祥/medical_records_labeled.jsonl \
-  --output-file mmedical/labeled_data/doctor_127_冯春祥/medical_records_labeled.jsonl \
-  --doctor-id 127 \
+  --input-file medical/labeled_data/doctor_820_刘根尚/medical_records_labeled.jsonl\
+  --output-file medical/labeled_data/doctor_820_刘根尚/medical_records_labeled.jsonl\
+  --doctor-id 820 \
   --yes
     
 

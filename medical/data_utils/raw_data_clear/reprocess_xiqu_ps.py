@@ -31,7 +31,7 @@ from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu  # noqa
 from medical.data_utils.raw_data_clear.reprocess_xiqu_order_sn import replace_top_level_field  # noqa: E402
 
 
-def prepare_file(path: Path, source_dir: Path) -> tuple[bytes, bytes, int, int]:
+def prepare_file(path: Path, source_dir: Path, *, online_dir: Path | None = None) -> tuple[bytes, bytes, int, int]:
     """Validate patient and visit identities before replacing only the ps JSON span."""
     doctor = path.parent.name.rsplit("_", 1)[-1]
     original = path.read_bytes()
@@ -46,7 +46,9 @@ def prepare_file(path: Path, source_dir: Path) -> tuple[bytes, bytes, int, int]:
         order = xiqu.clean_text(record.get("order_sn"))
         if not card or not patient or not order:
             raise ValueError(f"{path}:{i + 1} 缺少患者证件号、patient_id 或 order_sn")
-        if card_to_patient.setdefault(card, patient) != patient or patient_to_card.setdefault(patient, card) != card:
+        if card != "**" and (
+            card_to_patient.setdefault(card, patient) != patient or patient_to_card.setdefault(patient, card) != card
+        ):
             raise ValueError(f"{path}:{i + 1} patient_id 与证件号映射不一致")
         key = (patient, order)
         if key in seen_keys:
@@ -62,26 +64,57 @@ def prepare_file(path: Path, source_dir: Path) -> tuple[bytes, bytes, int, int]:
         matching = xiqu.select_prescriptions_for_record(row, by_mzh)
         if matching.empty:
             continue
-        # Keep the original allocator's first nonblank card rule, but validate its existing patient ID.
+        # A shared mask cannot identify a patient. Match masked visits only to masked source rows.
         card = xiqu.normalize_patient_idcard(xiqu._first_value(matching, "证件号"))
         patient = card_to_patient.get(card)
-        if patient is None:
+        if patient is None and card != "**":
             continue
         key = (patient, row["_mzh"], xiqu.datetime_text(row.get("时间")),
                xiqu.normalize_patient_name(row.get("患者姓名")), card)
+        if card == "**" and key in source_index:
+            raise ValueError(f"{path} 脱敏证件号对应多条相同门诊号、时间和姓名的源病历，取消更新")
         ps = xiqu.aggregate_prescriptions(matching, row.get("治疗计划及建议"))
         encoded = json.dumps(ps, ensure_ascii=False, separators=(",", ":"), default=str)
         source_index[key][encoded] = ps
 
+    online = defaultdict(list)
+    if online_dir is not None and any(order.startswith("ZX") for _, order in seen_keys):
+        for file in online_dir.glob(f"{doctor}_*.json"):
+            for row in json.loads(file.read_text(encoding="utf-8")):
+                online[xiqu.clean_text(row.get("order_sn"))].append(row)
+
     changed = 0
+    matched_masked_visits = set()
     for i, record in records:
         patient = xiqu.normalize_number(record["patient_id"])
         order = xiqu.clean_text(record["order_sn"])
+        if online_dir is not None and order.startswith("ZX"):
+            matches = online.get(order, [])
+            if len(matches) != 1:
+                raise ValueError(f"{path}:{i + 1} 匹配到 {len(matches)} 条线上订单，取消更新")
+            source = matches[0]
+            time = xiqu.datetime_text(record.get("see_doc_time"))
+            doctor_id = xiqu.normalize_number(record.get("doctor_id"))
+            if (
+                not time or not doctor_id
+                or time != xiqu.datetime_text(source.get("see_doc_time"))
+                or doctor_id != xiqu.normalize_number(source.get("doctor_id"))
+                or patient != xiqu.normalize_number(source.get("patient_id"))
+            ):
+                raise ValueError(f"{path}:{i + 1} 线上订单的患者、医生或就诊时间不一致，取消更新")
+            lines[i] = replace_top_level_field(lines[i], "ps", source["ps"])
+            changed += record.get("ps") != source["ps"]
+            continue
         visit_time = record.get("created_at") or record.get("start_time")
         base_order = xiqu.get_base_order_no(order, visit_time, source_orders)
-        key = (patient, base_order, xiqu.datetime_text(visit_time),
-               xiqu.normalize_patient_name(record.get("patient_name")),
-               xiqu.normalize_patient_idcard(record.get("patient_idcard")))
+        card = xiqu.normalize_patient_idcard(record.get("patient_idcard"))
+        visit = xiqu.datetime_text(visit_time)
+        key = (None if card == "**" else patient, base_order, visit,
+               xiqu.normalize_patient_name(record.get("patient_name")), card)
+        if card == "**":
+            if not base_order or not visit or key in matched_masked_visits:
+                raise ValueError(f"{path}:{i + 1} 脱敏病历的门诊号或就诊时间缺失，或同次就诊重复，取消更新")
+            matched_masked_visits.add(key)
         candidates = source_index.get(key, {})
         if len(candidates) != 1:
             raise ValueError(f"{path}:{i + 1} patient_id={patient} order_sn={order} "

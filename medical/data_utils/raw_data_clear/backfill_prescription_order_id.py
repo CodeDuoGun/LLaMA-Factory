@@ -19,7 +19,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from medical.data_utils.prescription_output import ensure_prescription_order_id
+from medical.data_utils.prescription_output import assign_prescription_order_ids, ensure_prescription_order_id
 from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu
 from medical.data_utils.raw_data_clear import clear_zongyuan_records as zy
 from medical.data_utils.raw_data_clear import reprocess_xiqu_ps, reprocess_zongyuan_ps
@@ -31,8 +31,8 @@ from medical.data_utils.raw_data_clear.reprocess_xiqu_order_sn import replace_to
 FIELD = "prescription_order_id"
 
 
-def match_ids(items: list[dict], source: list[dict]) -> None:
-    """先匹配完整明细，再匹配药名一致但剂量已调整的处方。"""
+def match_ids(items: list[dict], source: list[dict]) -> int:
+    """先匹配明细和药名，再按病历分配缺失编号，返回参与自增的处方数。"""
     for ps in items:
         ensure_prescription_order_id(ps)
     used = {ps[FIELD] for ps in items if ps[FIELD]}
@@ -71,6 +71,11 @@ def match_ids(items: list[dict], source: list[dict]) -> None:
                     candidates.remove(chosen)
                     remaining.remove(chosen)
 
+    # 0 在匹配阶段表示缺号，分配后则是有效的首个本地编号。
+    unmatched = sum(not ps[FIELD] for ps in items)
+    assign_prescription_order_ids(items)
+    return unmatched
+
 
 def backfill(path: Path, xiqu_dir: Path, zy_dir: Path, write: bool) -> None:
     doctor = path.parent.name.rsplit("_", 1)[-1]
@@ -79,7 +84,7 @@ def backfill(path: Path, xiqu_dir: Path, zy_dir: Path, write: bool) -> None:
     if west and general:
         raise ValueError(f"{doctor} 同时存在于两个院区，请指定源目录")
     if west:
-        original, rebuilt, _, _ = reprocess_xiqu_ps.prepare_file(path, xiqu_dir)
+        original, rebuilt, _, _ = reprocess_xiqu_ps.prepare_file(path, xiqu_dir, online_dir=xiqu_dir.parent / "二期online")
     elif general:
         files = {name: (a, b) for name, a, b in zy.discover_phase2_doctor_files(zy_dir)}
         original, rebuilt, _, _ = reprocess_zongyuan_ps.prepare_file(path, *files[doctor])
@@ -89,17 +94,25 @@ def backfill(path: Path, xiqu_dir: Path, zy_dir: Path, write: bool) -> None:
 
     lines = original.decode("utf-8").splitlines(keepends=True)
     stats = Counter()
+    seen = {}
     for i, (line, ref) in enumerate(zip(lines, rebuilt.decode("utf-8").splitlines(), strict=True)):
         if not line.strip():
             continue
-        items = json.loads(line).get("ps") or []
+        record = json.loads(line)
+        order = str(record["order_sn"]).strip()
+        items = record.get("ps") or []
         before = [p.get(FIELD) for p in items]
-        match_ids(items, json.loads(ref).get("ps") or [])
+        stats["本地编号处方"] += match_ids(items, json.loads(ref).get("ps") or [])
         after = [p[FIELD] for p in items]
-        stats["新增处方号"] += sum(bool(b) and not a for a, b in zip(before, after, strict=True))
-        stats["空处方号"] += after.count("")
-        if "" in after:
-            print(f"第 {i + 1} 行仍有空处方号")
+        for number in after:
+            key = (order, number)
+            if key in seen:
+                raise ValueError(
+                    f"{path} 第 {seen[key]} 行与第 {i + 1} 行存在重复组合："
+                    f"order_sn={order}, {FIELD}={number}，取消写入"
+                )
+            seen[key] = i + 1
+        stats["新增处方号"] += sum(a != b and not a for a, b in zip(before, after, strict=True))
         if before != after:
             lines[i] = replace_top_level_field(line, "ps", items)
             stats["变更病历"] += 1
@@ -123,6 +136,11 @@ if __name__ == "__main__":
     去掉   --write， 为仅预览
     PYTHONPATH=. python -m medical.data_utils.raw_data_clear.backfill_prescription_order_id \
   --input medical/labeled_data/doctor_* \
+  --write
+
+处理单个医生
+    PYTHONPATH=. python -m medical.data_utils.raw_data_clear.backfill_prescription_order_id \
+  --input medical/labeled_data/doctor_820_刘根尚/medical_records_labeled.jsonl \
   --write
 
     """
