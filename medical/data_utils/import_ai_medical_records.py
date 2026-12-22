@@ -19,7 +19,6 @@ import json
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
-from medical.utils.log import logger
 from medical.data_utils.ai_medical_records import (
     DEFAULT_TABLE_NAME,
     AIMedicalRecordRepository,

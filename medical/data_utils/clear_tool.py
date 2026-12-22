@@ -623,11 +623,16 @@ def _load_drug_name_mapping(path: Path) -> dict[str, str]:
 
 
 def map_offline_drug_names(
-    prescription: dict[str, Any], doctor_id: int, *, order_sn: str = "", mapping_path: Path = DEFAULT_DRUG_MAPPING_PATH
+    prescription: dict[str, Any],
+    doctor_id: int | None,
+    *,
+    order_sn: str = "",
+    mapping_path: Path = DEFAULT_DRUG_MAPPING_PATH,
+    apply_doctor_filter: bool = True,
 ) -> None:
-    """按药名去重，记录未匹配药名和首次出现的病历订单号."""
+    """按药名去重，记录未匹配药名首次出现的订单号和医生 ID."""
 
-    if _text(prescription.get("drug_process_name")) != "饮片" and doctor_id in (168, 677):
+    if apply_doctor_filter and doctor_id in (168, 677) and _text(prescription.get("drug_process_name")) != "饮片":
         return
     drugs = (prescription.get("prescription_items") or {}).get("drugs", prescription.get("drugs", []))
     if not drugs:
@@ -648,14 +653,15 @@ def map_offline_drug_names(
         with _UNMATCHED_NAMES_LOCK, path.open("a+", encoding="utf-8") as file:
             file.seek(0)
             content = file.read()
-            known = {line.strip().rsplit(" ", 1)[0] for line in content.splitlines()}
+            # 旧记录只有药名和可选订单号，新记录末尾带有医生 ID。
+            known = {line.rsplit(" doctor_id=", 1)[0].strip().rsplit(" ", 1)[0] for line in content.splitlines()}
             new_names = [name for name in dict.fromkeys(unmatched) if name not in known]
             if new_names:
-                logger.info(f"未匹配主药品{new_names}")
+                logger.info(f"未匹配主药品{new_names}, doctor_id={doctor_id}")
                 if content and not content.endswith("\n"):
                     file.write("\n")
-                sn = _text(order_sn) or _text(prescription.get("order_sn"))
-                file.writelines(f"{name} {sn}\n" if sn else f"{name}\n" for name in new_names)
+                sn = _text(order_sn) or _text(prescription.get("order_sn")) or "-"
+                file.writelines(f"{name} {sn} doctor_id={_text(doctor_id) or '-'}\n" for name in new_names)
 
 
 def postprocess_prescriptions(record: dict[str, Any]) -> dict[str, Any]:
