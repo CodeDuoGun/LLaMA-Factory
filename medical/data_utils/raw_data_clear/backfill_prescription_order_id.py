@@ -35,14 +35,17 @@ def match_ids(items: list[dict], source: list[dict]) -> int:
     """先匹配明细和药名，再按病历分配缺失编号，返回参与自增的处方数。"""
     for ps in items:
         ensure_prescription_order_id(ps)
-    used = {ps[FIELD] for ps in items if ps[FIELD]}
-    remaining = [p for p in source if p.get(FIELD) and p[FIELD] not in used]
+    def prescription_key(ps):
+        return ps[FIELD], (ps.get("drug_process_name") or "").strip()
+
+    used = {prescription_key(ps) for ps in items if ps[FIELD]}
+    remaining = [p for p in source if p.get(FIELD) and prescription_key(p) not in used]
     pending = [p for p in items if not p[FIELD]]
     for names_only in (False, True):
         def key(ps):
             drugs = drug_signature(ps)
             return (
-                ps.get("drug_process_name") or "",
+                (ps.get("drug_process_name") or "").strip(),
                 tuple(d[0] for d in drugs) if names_only else tuple(drugs),
             )
 
@@ -77,7 +80,9 @@ def match_ids(items: list[dict], source: list[dict]) -> int:
     return unmatched
 
 
-def backfill(path: Path, xiqu_dir: Path, zy_dir: Path, write: bool) -> None:
+def prepare_backfill(
+    path: Path, xiqu_dir: Path, zy_dir: Path, *, convert_units: bool = False
+) -> tuple[bytes, list[str], Counter] | None:
     doctor = path.parent.name.rsplit("_", 1)[-1]
     west = (xiqu_dir / f"{doctor}.xlsx").is_file()
     general = list(zy_dir.glob(f"{doctor}-门诊收费明细*.xlsx"))
@@ -94,6 +99,15 @@ def backfill(path: Path, xiqu_dir: Path, zy_dir: Path, write: bool) -> None:
 
     lines = original.decode("utf-8").splitlines(keepends=True)
     stats = Counter()
+    if convert_units:
+        from medical.data_utils.raw_data_clear import convert_xiqu_drug_num, convert_zongyuan_drug_num
+
+        if west:
+            doses = convert_xiqu_drug_num.convert_lines(lines, xiqu_dir, doctor)
+        else:
+            doses = convert_zongyuan_drug_num.convert_lines(lines, *files[doctor])
+        doses.pop("变更病历", None)
+        stats.update(doses)
     seen = {}
     for i, (line, ref) in enumerate(zip(lines, rebuilt.decode("utf-8").splitlines(), strict=True)):
         if not line.strip():
@@ -104,19 +118,28 @@ def backfill(path: Path, xiqu_dir: Path, zy_dir: Path, write: bool) -> None:
         before = [p.get(FIELD) for p in items]
         stats["本地编号处方"] += match_ids(items, json.loads(ref).get("ps") or [])
         after = [p[FIELD] for p in items]
-        for number in after:
-            key = (order, number)
+        for index, ps in enumerate(items, 1):
+            number = ps[FIELD]
+            process = (ps.get("drug_process_name") or "").strip()
+            key = (order, number, process)
+            location = f"第 {i + 1} 行第 {index} 张处方"
             if key in seen:
                 raise ValueError(
-                    f"{path} 第 {seen[key]} 行与第 {i + 1} 行存在重复组合："
-                    f"order_sn={order}, {FIELD}={number}，取消写入"
+                    f"{path} {seen[key]}与{location}存在重复组合："
+                    f"order_sn={order}, {FIELD}={number}, drug_process_name={process}，取消写入"
                 )
-            seen[key] = i + 1
+            seen[key] = location
         stats["新增处方号"] += sum(a != b and not a for a, b in zip(before, after, strict=True))
         if before != after:
             lines[i] = replace_top_level_field(line, "ps", items)
             stats["变更病历"] += 1
-    write_conversion(path, original, lines, stats, not write)
+    return original, lines, stats
+
+
+def backfill(path: Path, xiqu_dir: Path, zy_dir: Path, write: bool) -> None:
+    prepared = prepare_backfill(path, xiqu_dir, zy_dir)
+    if prepared is not None:
+        write_conversion(path, *prepared, dry_run=not write)
 
 
 def main() -> None:

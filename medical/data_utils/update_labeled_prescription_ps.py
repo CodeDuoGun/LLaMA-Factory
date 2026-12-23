@@ -27,8 +27,11 @@ import argparse
 import copy
 import json
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_FLOOR
+from functools import lru_cache
 
 from pathlib import Path
 from typing import Any
@@ -45,6 +48,7 @@ from medical.data_utils.clear_tool import (clean_doctor_advice,
     ) 
 from medical.utils.log import logger
 from medical.data_utils.prescription_output import assign_prescription_order_ids, flatten_prescription
+from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -95,6 +99,7 @@ class LabeledRecord:
     line_number: int
     ps: list[dict[str, Any]] | None = None
     doctor_name: str = ""
+    visit_time: str = ""
 
 
 @dataclass(frozen=True)
@@ -199,6 +204,7 @@ def load_labeled_records(root: Path, doctor_ids: set[str] | None = None) -> dict
                 line_number=line_number,
                 ps=record.get("ps"),
                 doctor_name=_text(record.get("doctor_name")),
+                visit_time=_text(record.get("created_at") or record.get("start_time")),
             )
 
     if not records:
@@ -243,11 +249,111 @@ def load_raw_prescriptions(root: Path, target_keys: set[RecordKey]) -> dict[Reco
     return prescriptions
 
 
-def format_labeled_prescriptions(ps: Any, *, order_sn: str, doctor_id: int) -> list[dict[str, Any]]:
+@lru_cache(maxsize=1)
+def _granule_factors() -> dict[str, Decimal]:
+    import pandas as pd
+
+    path = PROJECT_ROOT / "medical/data/西区颗粒换算_20261223.xlsx"
+    table = pd.read_excel(path, dtype=str, keep_default_na=False)
+    factors = {}
+    for name, value in table[["名称", "当量值"]].itertuples(index=False, name=None):
+        name = _text(name)
+        factor = Decimal(_text(value))
+        if not name or not factor.is_finite() or factor <= 0 or factors.setdefault(name, factor) != factor:
+            raise ValueError(f"{path} 药品名称或当量值异常: {name}={value}")
+    return factors
+
+
+@lru_cache(maxsize=2)
+def _granule_source(path: Path):
+    frame = xiqu.prepare_prescription_data(path)
+    herbs = frame[frame["_category"].isin(xiqu.HERBAL_CATEGORIES)]
+    columns = ["_mzh", "_fee_date", "_rx_no", "项目名称", "单量"]
+    return {key: rows for key, rows in herbs[columns].groupby("_mzh", sort=False)}
+
+
+def _is_granule(drug: dict[str, Any]) -> bool:
+    return _text(drug.get("unit_name") or drug.get("unit")) == "颗粒" or "配方颗粒" in _text(drug.get("drug_name"))
+
+
+def convert_granule_doses(
+    prescription: dict[str, Any], *, doctor_id: int, order_sn: str, visit_time: str = "", rx_no: Any = None
+) -> None:
+    """用西区原处方单量换算，避免使用已取整或已换算的 drug_num。"""
+    if prescription.get("drug_process_name") not in ("饮片", "颗粒"):
+        return
+    targets = [drug for drug in prescription["drugs"] if _is_granule(drug)]
+    if not targets:
+        return
+    doctor = DOCTORS_MAPPING.get(int(doctor_id))
+    source = _granule_source(xiqu.DEFAULT_DATA_DIR / f"{doctor}.xlsx")
+    order = xiqu.get_base_order_no(order_sn, visit_time, source.keys())
+    visit = xiqu.parse_datetime(visit_time)
+    rows = xiqu.select_prescriptions_for_record(
+        {"_mzh": order, "_visit_date": visit.date() if visit is not None else None}, source
+    )
+    context = f"order_sn={order_sn}, 处方号={rx_no}"
+    if rows.empty:
+        raise ValueError(f"{context} 未找到对应西区处方")
+    factors = _granule_factors()
+    names = {_text(d.get("drug_name")) for d in targets}
+    if missing := names - factors.keys():
+        raise ValueError(f"{context} 缺少颗粒当量值: {sorted(missing)}")
+    candidates = []
+    for number, group in rows.groupby("_rx_no"):
+        if rx_no and _text(rx_no) != "0" and _text(rx_no) != number:
+            continue
+        doses = {}
+        for name, amount in group[["项目名称", "单量"]].itertuples(index=False, name=None):
+            name = xiqu.clean_text(name)
+            if name in names:
+                doses.setdefault(name, set()).add(Decimal(xiqu.clean_text(amount)))
+        if names == doses.keys() and doses not in candidates:
+            candidates.append(doses)
+    if len(candidates) > 1:
+        # 同次就诊可能开出多张药名相同的处方，仅用未取整的原量消歧。
+        for drug in targets:
+            original = _text(drug.get("origin_drug_num"))
+            if original:
+                name = _text(drug["drug_name"])
+                candidates = [doses for doses in candidates if Decimal(original) in doses[name]]
+    if len(candidates) != 1:
+        raise ValueError(f"{context} 匹配到 {len(candidates)} 张颗粒处方")
+    amounts = {}
+    for name, values in candidates[0].items():
+        if len(values) != 1:
+            raise ValueError(f"{context} {name} 存在多个单量")
+        amount = next(iter(values))
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError(f"{context} {name} 单量异常: {amount}")
+        amounts[name] = int((amount * factors[name]).to_integral_value(rounding=ROUND_FLOOR))
+    for drug in targets:
+        drug["drug_num"] = amounts[_text(drug["drug_name"])]
+        for field in ("unit", "unit_name"):
+            if _text(drug.get(field)) == "颗粒":
+                drug[field] = "g"
+    prescription["drug_process_name"] = "饮片"
+    # 原始名称用于查当量，完成换算后才对这些药品做主药名映射。
+    map_offline_drug_names(
+        {"drug_process_name": "饮片", "drugs": targets}, doctor_id=doctor_id, order_sn=order_sn
+    )
+
+
+def format_labeled_prescriptions(
+    ps: Any, *, order_sn: str, doctor_id: int, visit_time: str = ""
+) -> list[dict[str, Any]]:
     """兼容二期标注文件中的原始、已格式化及混合处方，禁止缺失值清空数据库."""
     if not isinstance(ps, list):
         raise ValueError(f"order_sn={order_sn} 标注 ps 必须是数组，不能缺失或为 null")
-    return format_ps(ps, order_sn=order_sn)
+    result = format_ps(ps, order_sn=order_sn)
+    for prescription in result:
+        # 缺号时 format_ps 在单条病历内从 0 编号，不能拿本地序号查西区处方号。
+        number = prescription["prescription_order_id"]
+        convert_granule_doses(
+            prescription, doctor_id=doctor_id, order_sn=order_sn, visit_time=visit_time,
+            rx_no=number if number >= len(result) else None,
+        )
+    return result
 
 
 
@@ -323,7 +429,8 @@ def build_update_plan(
             source_path = labeled.path
             position = labeled.line_number
             try:
-                formatted_ps = processor(labeled.ps, doctor_id=labeled.doctor_id, order_sn=labeled.order_sn)
+                options = {"visit_time": labeled.visit_time} if processor is format_labeled_prescriptions else {}
+                formatted_ps = processor(labeled.ps, doctor_id=labeled.doctor_id, order_sn=labeled.order_sn, **options)
             except Exception as exc:
                 raise ValueError(
                     f"标注处方格式化失败: doctor_id={key[0]}, order_sn={key[1]}, 文件={source_path} 第 {position} 行"
@@ -485,29 +592,79 @@ def update_labeled_files(updates: list[PrescriptionUpdate]) -> tuple[int, int]:
     return updated_files, updated_records
 
 
+def _count_conversions(before: list[dict], after: list[dict], stats: Counter) -> None:
+    """按病历汇总，颗粒转克不重复计入普通单位换算。"""
+    counts = Counter()
+    for old, new in zip(before, after, strict=True):
+        if old.get("drug_process_name") not in ("饮片", "颗粒"):
+            continue
+        items = old.get("prescription_items") or {}
+        drugs = items.get("drugs", old.get("drugs", items.get("drugList", [])))
+        for drug, result in zip(drugs, new["drugs"], strict=True):
+            unit = _text(drug.get("unit") or drug.get("unit_name")).lower()
+            if _is_granule(drug):
+                counts["配方颗粒"] += 1
+            elif unit not in ("", "克", "g") and _text(result.get("unit")).lower() in ("克", "g"):
+                counts["普通单位转克"] += 1
+    for name, count in counts.items():
+        stats[name + "病历"] += 1
+        stats[name + "明细"] += count
+
+
 def process_prescription_file(
     input_path: Path,
     output_path: Path,
     *,
     doctor_ids: set[str] | None = None,
     dry_run: bool = False,
+    stats: Counter | None = None,
 ) -> tuple[int, int]:
     """按医生路由清理指定文件，仅替换 ps，原子写入输出文件；返回总数和处理数."""
     for path in (input_path, output_path):
         if path.suffix.lower() not in {".json", ".jsonl"}:
             raise ValueError(f"输入和输出文件须为 JSON/JSONL: {path}")
     total = processed = 0
+    source = _iter_json_records(input_path)
+    folder = input_path.parent.name.split("_", 2)
+    snapshot = None
+    if (
+        input_path.suffix.lower() == ".jsonl" and len(folder) == 3 and folder[0] == "doctor"
+        and folder[2] in PHASE2_DOCTOR_NAMES - HANDWRITTEN_DOCTOR_NAMES
+        and (doctor_ids is None or folder[1] in doctor_ids)
+    ):
+        from medical.data_utils.raw_data_clear import backfill_prescription_order_id as backfill
+
+        for position, row in source:
+            if _text(row.get("doctor_id")) != folder[1]:
+                raise ValueError(f"{input_path} 第 {position} 行医生 ID 与目录不符，取消处理")
+        prepared = backfill.prepare_backfill(
+            input_path, xiqu.DEFAULT_DATA_DIR, backfill.zy.DEFAULT_PHASE2_DATA_DIR, convert_units=True
+        )
+        if prepared is None:
+            raise ValueError(f"{input_path} 缺少对应院区源表，取消处理")
+        snapshot, lines, summary = prepared
+        if stats is not None:
+            stats.update(summary)
+        source = ((i, json.loads(line)) for i, line in enumerate(lines, 1) if line.strip())
 
     def records() -> Iterator[dict[str, Any]]:
         nonlocal total, processed
-        for position, record in _iter_json_records(input_path):
+        for position, record in source:
             total += 1
             if doctor_ids is None or _text(record.get("doctor_id")) in doctor_ids:
-                processor = get_labeled_prescription_processor(record.get("doctor_id"), record.get("doctor_name", ""))
+                processor = get_labeled_prescription_processor(
+                    record.get("doctor_id"), record.get("doctor_name", "")
+                ) or format_labeled_prescriptions
                 try:
-                    record["ps"] = (processor or format_labeled_prescriptions)(
-                        record.get("ps"), doctor_id=record.get("doctor_id"), order_sn=_text(record.get("order_sn"))
+                    options = {}
+                    if processor is format_labeled_prescriptions:
+                        options["visit_time"] = record.get("created_at") or record.get("start_time")
+                    original = record.get("ps")
+                    record["ps"] = processor(
+                        original, doctor_id=record.get("doctor_id"), order_sn=_text(record.get("order_sn")), **options
                     )
+                    if stats is not None and processor is format_labeled_prescriptions:
+                        _count_conversions(original, record["ps"], stats)
                 except Exception as exc:
                     logger.error(exc)
                     raise ValueError(f"{input_path} 第 {position} 条记录处方处理失败") from exc
@@ -536,6 +693,14 @@ def process_prescription_file(
                 target.write("\n")
             if as_json:
                 target.write("]\n")
+        if snapshot is not None and input_path.resolve() == output_path.resolve():
+            if input_path.read_bytes() != snapshot:
+                raise RuntimeError(f"{input_path} 已被其他程序修改，取消写入")
+            with tempfile.NamedTemporaryFile(
+                dir=input_path.parent, prefix=input_path.name + ".", suffix=".bak", delete=False
+            ) as backup:
+                backup.write(snapshot)
+            print("备份", backup.name)
         temporary_path.replace(output_path)
         temporary_path = None
     finally:
@@ -604,17 +769,16 @@ def main() -> None:
 
 #  重新update 标注表中的ps字段
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/processed_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
-  --output-file medical/processed_data/doctor_677_朴炳奎/medical_records_labeled_cleaned.jsonl \
-  --doctor-id 677 \
+  --input-file medical/labeled_data/doctor_164_李佩文/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_164_李佩文/medical_records_labeled.jsonl \
+  --doctor-id 164 \
   --yes
 
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_820_刘根尚/medical_records_labeled.jsonl\
-  --output-file medical/labeled_data/doctor_820_刘根尚/medical_records_labeled.jsonl\
-  --doctor-id 820 \
-  --yes
-    
+  --input-file medical/labeled_data/doctor_403_李方洁/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_403_李方洁/medical_records_labeled.jsonl \
+  --doctor-id 403 \
+  --dry-run
 
     """
     parser = build_parser()
@@ -625,13 +789,18 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
     if args.input_file is not None or args.output_file is not None:
         if args.input_file is None or args.output_file is None:
             parser.error("--input-file 和 --output-file 必须同时指定")
+        stats = Counter()
         total, processed = process_prescription_file(
-            args.input_file, args.output_file, doctor_ids=doctor_ids, dry_run=args.dry_run
+            args.input_file, args.output_file, doctor_ids=doctor_ids, dry_run=args.dry_run, stats=stats
         )
         if args.dry_run:
             print(f"文件预览完成：共 {total} 条，处理 {processed} 条，未写入输出文件")
         else:
             print(f"文件处理完成：共 {total} 条，处理 {processed} 条，输出至 {args.output_file}")
+        for name in ("配方颗粒", "普通单位转克"):
+            print(f"本次{name}换算：{stats[name + '病历']} 条病历，{stats[name + '明细']} 条药品明细")
+        if "新增处方号" in stats:
+            print(f"新增处方号：{stats['新增处方号']}，参与本地编号：{stats['本地编号处方']}")
         if args.yes and not args.dry_run:
             updates = load_file_updates(args.output_file, doctor_ids)
             manager = DBManager()

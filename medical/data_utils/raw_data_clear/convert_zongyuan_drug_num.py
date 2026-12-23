@@ -33,6 +33,11 @@ def convert_file(path: Path, record_file: Path, charge_file: Path, dry_run: bool
     """仅修改能唯一确定克数的药品，保留原始标注及其他处方内容。"""
     original = path.read_bytes()
     lines = original.decode("utf-8").splitlines(keepends=True)
+    stats = convert_lines(lines, record_file, charge_file)
+    write_conversion(path, original, lines, stats, dry_run)
+
+
+def convert_lines(lines: list[str], record_file: Path, charge_file: Path) -> Counter:
     targets = {}
     stats = Counter()
     for i, line in enumerate(lines):
@@ -47,14 +52,13 @@ def convert_file(path: Path, record_file: Path, charge_file: Path, dry_run: bool
         if items:
             targets[i] = (record, items)
     if not targets:
-        print(path, "没有待换算的中药")
-        return
+        return stats
 
     mapping = encounter_mapping(record_file, {record_key(record) for record, _ in targets.values()})
     encounters = {next(iter(ids)) for ids in mapping.values() if len(ids) == 1}
     if not encounters:
-        print(path, "无唯一匹配的就诊记录，未写入")
-        return
+        stats["就诊未唯一匹配"] = len(targets)
+        return stats
     rows = read_target_prescriptions(charge_file, encounters)
     if "规格" not in rows:
         raise ValueError(f"{charge_file} 缺少规格列")
@@ -91,13 +95,16 @@ def convert_file(path: Path, record_file: Path, charge_file: Path, dry_run: bool
             else:
                 number = float(amount)
                 drug["drug_num"] = int(number) if number.is_integer() else number
+            stats["普通单位转克明细"] += 1
+            stats[f"{key[2]}转g明细"] += 1
             drug[field] = "g"
             stats[f"{name}换算"] += 1
             changed = True
         if changed:
+            stats["普通单位转克病历"] += 1
             lines[i] = replace_top_level_field(lines[i], "ps", record["ps"])
             stats["变更病历"] += 1
-    write_conversion(path, original, lines, stats, dry_run)
+    return stats
 
 
 def main() -> None:

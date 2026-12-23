@@ -29,22 +29,26 @@ def herbal_items(record):
         process = ps.get("drug_process_name")
         if process not in {"饮片", "颗粒"}:
             continue
-        for drug in ps.get("drugs") or []:
-            yield process, drug, "unit"
-        for drug in (ps.get("prescription_items") or {}).get("drugList") or []:
-            yield process, drug, "unit_name"
+        items = ps.get("prescription_items") or {}
+        for drug in items.get("drugs", ps.get("drugs", items.get("drugList"))) or []:
+            yield process, drug, "unit" if drug.get("unit") else "unit_name"
 
 
 def convert_file(path: Path, source_dir: Path, dry_run: bool) -> None:
     doctor = path.parent.name.rsplit("_", 1)[-1]
+    original = path.read_bytes()
+    lines = original.decode("utf-8").splitlines(keepends=True)
+    stats = convert_lines(lines, source_dir, doctor)
+    write_conversion(path, original, lines, stats, dry_run)
+
+
+def convert_lines(lines: list[str], source_dir: Path, doctor: str) -> Counter:
     source = xiqu.prepare_prescription_data(source_dir / f"{doctor}.xlsx")
     if "规格" not in source:
         raise ValueError(f"{doctor}.xlsx 缺少规格列")
     orders = set(source["_mzh"])
     herbs = source[source["_category"].isin(xiqu.HERBAL_CATEGORIES)]
     by_order = dict(tuple(herbs.groupby("_mzh", sort=False)))
-    original = path.read_bytes()
-    lines = original.decode("utf-8").splitlines(keepends=True)
     stats = Counter()
     for i, line in enumerate(lines):
         if not line.strip():
@@ -85,14 +89,17 @@ def convert_file(path: Path, source_dir: Path, dry_run: bool) -> None:
                 drug["drug_num"] = format(value.normalize(), "f")
             else:
                 drug["drug_num"] = int(value) if value == int(value) else float(value)
+            stats["普通单位转克明细"] += 1
+            stats[f"{key[2]}转g明细"] += 1
             drug[field] = "g"
             stats[f"{name}换算"] += 1
             changed = True
         if changed:
+            stats["普通单位转克病历"] += 1
             lines[i] = replace_top_level_field(line, "ps", record["ps"])
             stats["变更病历"] += 1
 
-    write_conversion(path, original, lines, stats, dry_run)
+    return stats
 
 
 def write_conversion(path: Path, original: bytes, lines: list[str], stats: Counter, dry_run: bool) -> None:

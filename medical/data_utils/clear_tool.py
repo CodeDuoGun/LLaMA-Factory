@@ -641,6 +641,10 @@ def map_offline_drug_names(
     unmatched = []
     for drug in drugs:
         name = _text(drug.get("drug_name"))
+        if name.endswith("配方颗粒"):
+            base = re.split(r"[（(]", name.removesuffix("配方颗粒"), maxsplit=1)[0].strip()
+            if base:
+                name = drug["drug_name"] = base
         standard = mapping.get(name)
         if standard is None:
             if name:
