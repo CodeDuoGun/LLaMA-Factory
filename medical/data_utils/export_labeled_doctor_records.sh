@@ -23,12 +23,12 @@ CONDA_ENV="${CONDA_ENV:-llamafactory}"
 AGENT_SCRIPT="${SCRIPT_DIR}/online_record_processor.py"
 
 usage() {
-  echo "用法: $0 <doctor_id> <doctor_name> [output_dir]" >&2
+  echo "用法: $0 <doctor_id> <doctor_name> [output_dir] [--status labeled,initial_labeled]" >&2
   echo "示例: $0 43 朱子奇" >&2
   echo "      $0 43 朱子奇 /data/medical/processed_data" >&2
 }
 
-if [[ $# -lt 2 || $# -gt 3 ]]; then
+if [[ $# -lt 2 ]]; then
   usage
   exit 2
 fi
@@ -43,8 +43,18 @@ if [[ -z "${DOCTOR_NAME}" ]]; then
   echo "[ERROR] doctor_name 不能为空" >&2
   exit 2
 fi
-if [[ $# -eq 3 ]]; then
-  OUTPUT_DIR="$3"
+shift 2
+STATUS=labeled
+if [[ $# -gt 0 && "$1" != --* ]]; then
+  OUTPUT_DIR="$1"
+  shift
+fi
+if [[ $# -gt 0 ]]; then
+  if [[ $# -ne 2 || "$1" != --status || ! "$2" =~ ^[a-z_]+(,[a-z_]+)*$ ]]; then
+    usage
+    exit 2
+  fi
+  STATUS="$2"
 fi
 
 if [[ ! -f "${AGENT_SCRIPT}" ]]; then
@@ -72,7 +82,7 @@ if ! "${RUNNER[@]}" -c "import langchain, langchain_core" >/dev/null 2>&1; then
 fi
 
 echo "[PYTHON] $("${RUNNER[@]}" -c "import sys; print(sys.executable)")"
-echo "[START] 导出 doctor_id=${DOCTOR_ID} 的全部 labeled 标注数据"
+echo "[START] 导出 doctor_id=${DOCTOR_ID} status=${STATUS} 的标注数据"
 echo "[OUTPUT] ${OUTPUT_DIR}/doctor_${DOCTOR_ID}_${DOCTOR_NAME}/medical_records_labeled.jsonl"
 
 cd "${REPO_ROOT}"
@@ -80,10 +90,10 @@ PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "${RUNNER[@]}" "${AGENT_S
   --data-source mysql \
   --export-mode \
   --doctor-id "${DOCTOR_ID}" \
-  --export-status labeled \
+  --export-status "${STATUS}" \
   --export-doctor-name "${DOCTOR_NAME}" \
   --export-file-name medical_records_labeled.jsonl \
   --limit 0 \
   --output-dir "${OUTPUT_DIR}"
 
-echo "[DONE] doctor_id=${DOCTOR_ID} 的 labeled 标注数据导出完成"
+echo "[DONE] doctor_id=${DOCTOR_ID} status=${STATUS} 标注数据导出完成"

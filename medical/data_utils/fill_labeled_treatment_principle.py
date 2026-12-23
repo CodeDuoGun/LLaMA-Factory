@@ -55,9 +55,9 @@ def is_empty(value: Any) -> bool:
     return value is None or not value.strip()
 
 
-def should_extract(record: dict[str, Any]) -> bool:
-    """Only process empty treatment principles on records not marked labeled."""
-    return record.get("status") != "labeled" and is_empty(record.get(FIELD))
+def should_extract(record: dict[str, Any], *, include_labeled: bool = False) -> bool:
+    """Skip completed annotations unless explicitly requested."""
+    return (include_labeled or record.get("status") != "labeled") and is_empty(record.get(FIELD))
 
 
 def read_records(path: Path) -> list[tuple[int, dict[str, Any]]]:
@@ -171,7 +171,7 @@ def build_context(record: dict[str, Any]) -> str:
     )
 
 
-def patch_file(path: Path, entries: dict[Key, dict[str, Any]]) -> int:
+def patch_file(path: Path, entries: dict[Key, dict[str, Any]], *, include_labeled: bool = False) -> int:
     from medical.data_utils.raw_data_clear.reprocess_xiqu_order_sn import replace_top_level_field
 
     original = path.read_text(encoding="utf-8")
@@ -188,7 +188,7 @@ def patch_file(path: Path, entries: dict[Key, dict[str, Any]]) -> int:
         if key in found:
             raise ValueError(f"{path} 存在重复病历: {key}")
         found.add(key)
-        if not should_extract(record):
+        if not should_extract(record, include_labeled=include_labeled):
             print(f"[跳过] {path}:{i + 1} 已有治则治法或 status=labeled，不回写")
             continue
         entry = entries[key]
@@ -254,7 +254,7 @@ async def run(args: argparse.Namespace) -> int:
             if key in seen:
                 raise ValueError(f"重复的医生/患者/订单标识: {key}")
             seen.add(key)
-            if not should_extract(record):
+            if not should_extract(record, include_labeled=args.include_labeled):
                 continue
             if key in journal:
                 entry = journal[key]
@@ -281,7 +281,7 @@ async def run(args: argparse.Namespace) -> int:
             if k in eligible_keys and Path(e["labeled_file"]).resolve() == path
         }
         if recover:
-            patch_file(path, recover)
+            patch_file(path, recover, include_labeled=args.include_labeled)
     pending = [(p, n, r) for p, n, r in rows if key_for(r) not in journal]
     if args.limit is not None:
         pending = pending[:args.limit]
@@ -343,7 +343,8 @@ async def run(args: argparse.Namespace) -> int:
         if successful:
             save_results(journal_path, journal, successful)
             for path in {Path(entry["labeled_file"]) for entry in successful}:
-                patch_file(path, {key_for(e): e for e in successful if Path(e["labeled_file"]) == path})
+                entries = {key_for(e): e for e in successful if Path(e["labeled_file"]) == path}
+                patch_file(path, entries, include_labeled=args.include_labeled)
         print(f"进度 {min(start + len(batch), len(pending))}/{len(pending)}；累计失败 {failures}", flush=True)
     return int(failures > 0)
 
@@ -353,6 +354,7 @@ def main() -> None:
     load_dotenv(PROJECT_ROOT / ".env")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--doctor-name", required=True)
+    parser.add_argument("--include-labeled", action="store_true", help="也处理已标注且治则治法为空的病历")
     parser.add_argument("--labeled-dir", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--file-pattern", default="medical_records_labeled*.jsonl")
     parser.add_argument("--manifest", type=Path, help="七字段提取成功清单；默认 clinical_extraction_generated.jsonl")

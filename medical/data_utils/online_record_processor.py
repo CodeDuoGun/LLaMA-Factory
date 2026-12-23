@@ -2440,7 +2440,10 @@ def export_mysql_records_to_local(args: argparse.Namespace) -> int:
 
     output_dir: Path = args.output_dir
     doctor_ids_filter = {_text(doctor_id) for doctor_id in (args.doctor_id or []) if _text(doctor_id)}
-    status_filter = _text(getattr(args, "export_status", ""))
+    raw_status = _text(getattr(args, "export_status", ""))
+    status_filter = [status.strip() for status in raw_status.split(",")] if raw_status else []
+    if "" in status_filter:
+        raise ValueError("--export-status 不能包含空状态")
     export_doctor_name = _text(getattr(args, "export_doctor_name", ""))
     export_file_name = _text(getattr(args, "export_file_name", "records.jsonl")) or "records.jsonl"
     if Path(export_file_name).name != export_file_name or export_file_name in {".", ".."}:
@@ -2496,7 +2499,7 @@ def export_mysql_records_to_local(args: argparse.Namespace) -> int:
             # 再次校验筛选条件，避免自定义数据库适配器忽略 filters 后误导出数据。
             if doctor_ids_filter and doctor_id not in doctor_ids_filter:
                 continue
-            if status_filter and _text(record.get("status")) != status_filter:
+            if status_filter and _text(record.get("status")) not in status_filter:
                 continue
             doctor_name = export_doctor_name or record.get("doctor_name")
             file = get_doctor_file(doctor_id, doctor_name)
@@ -3402,7 +3405,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--export-status",
         default="",
-        help="仅导出指定 status 的记录；例如 labeled。仅与 --export-mode 一起使用",
+        help="仅导出指定状态，多个状态用逗号分隔，例如 labeled,initial_labeled。仅与 --export-mode 一起使用",
     )
     parser.add_argument(
         "--export-doctor-name",

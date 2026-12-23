@@ -87,11 +87,20 @@ def load_extraction_prompt() -> str:
     return prompt
 
 
+MARRIED_ALIASES = ("离异", "丧偶", "再婚")
+
+
+def normalize_marriage_history(value: Any) -> Any:
+    if isinstance(value, str) and value.strip() in MARRIED_ALIASES:
+        return "已婚"
+    return value
+
+
 def build_output_schema() -> type:
     """Build the structured output model after CLI parsing, keeping --help lightweight."""
     from typing import Annotated
 
-    from pydantic import ConfigDict, Field, StringConstraints, create_model
+    from pydantic import BeforeValidator, ConfigDict, Field, StringConstraints, create_model
 
     non_empty_text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -106,7 +115,10 @@ def build_output_schema() -> type:
         diagnosis_illness=(non_empty_text, Field(..., description="非空的西医诊断")),
         diagnosis_sickness=(non_empty_text, Field(..., description="非空的中医病名")),
         diagnosis_disease=(non_empty_text, Field(..., description="非空的中医证候")),
-        marriage_history=(Literal["已婚", "未婚", ""], Field(..., description="婚姻状态")),
+        marriage_history=(
+            Annotated[Literal["已婚", "未婚", ""], BeforeValidator(normalize_marriage_history)],
+            Field(..., description="婚姻状态，离异、丧偶、再婚均归入已婚"),
+        ),
         birth_detail=(str, Field(..., description="明确的孕产或生育事实；无信息时为空字符串")),
         personal_history=(str, Field(..., description="清洗后的个人史")),
         family_history=(str, Field(..., description="清洗后的家族史")),
@@ -317,7 +329,7 @@ def build_record_payload(
         payload["visit_type"] = visit_type
     marriage_history = _text(record.get("marriage_history") or record.get("is_marriage_history"))
     if marriage_history:
-        payload["marriage_history"] = marriage_history
+        payload["marriage_history"] = normalize_marriage_history(marriage_history)
     if previous_context:
         payload.update(previous_context)
     return payload
@@ -387,6 +399,10 @@ def apply_result(record: dict[str, Any], result: Any) -> dict[str, Any]:
         value = getattr(result, field)
         if field == "patient_appeal":
             value = value.replace("发现", "")
+        elif field == "marriage_history":
+            original = _text(record.get("marriage_history") or record.get("is_marriage_history"))
+            if original in MARRIED_ALIASES:
+                value = "已婚"
         record[f"ai_{field}"] = value.strip() if isinstance(value, str) else value
     return record
 

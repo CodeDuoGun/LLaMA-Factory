@@ -116,6 +116,20 @@ class CleaningError(Exception):
     """Identifies the failed prompt without including model output or patient data."""
 
 
+def error_reason(exc: Exception) -> str:
+    """Report validation paths and reasons without logging the model's input values."""
+    from pydantic import ValidationError
+
+    if not isinstance(exc, ValidationError):
+        return type(exc).__name__
+
+    details = []
+    for error in exc.errors():
+        path = ".".join(map(str, error["loc"])) or "<root>"
+        details.append(f"{path}: {error['msg']} [{error['type']}]")
+    return "ValidationError: " + "; ".join(details)
+
+
 async def clean_record(
     source: dict[str, Any], previous: dict[str, Any] | None, stages: tuple[Any, Any], message_type: Any
 ) -> dict[str, Any]:
@@ -131,7 +145,7 @@ async def clean_record(
         result = await cleaner.ainvoke([message_type(content=json.dumps(payload, ensure_ascii=False))])
         apply_result(record, result.output)
     except Exception as exc:
-        raise CleaningError(f"record_clear.txt ({type(exc).__name__})") from exc
+        raise CleaningError(f"record_clear.txt ({error_reason(exc)})") from exc
 
     try:
         extraction = build_clinical_extraction_payload(record)
@@ -141,7 +155,7 @@ async def clean_record(
         result = await extractor.ainvoke([message_type(content=json.dumps(extraction, ensure_ascii=False))])
         return apply_clinical_extraction_result(record, result.output)
     except Exception as exc:
-        raise CleaningError(f"extract_prompt.txt ({type(exc).__name__})") from exc
+        raise CleaningError(f"extract_prompt.txt ({error_reason(exc)})") from exc
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -206,6 +220,9 @@ async def run(args: argparse.Namespace) -> int:
     success_count = failure_count = 0
     for start in range(0, len(selected), args.batchsize):
         batch = selected[start : start + args.batchsize]
+        for index, number in enumerate(batch, start=start + 1):
+            sn = order_sn(records[number]) or "未提供"
+            print(f"[{index}/{len(selected)}] 正在处理病历：第 {number} 行，order_sn={sn}", flush=True)
         results = await asyncio.gather(
             *(clean_record(records[number], previous.get(number), stages, HumanMessage) for number in batch),
             return_exceptions=True,
@@ -215,8 +232,9 @@ async def run(args: argparse.Namespace) -> int:
         for number, result in zip(batch, results, strict=True):
             if isinstance(result, Exception):
                 failures.append(records[number])
-                reason = str(result) if isinstance(result, CleaningError) else type(result).__name__
-                print(f"第 {number} 行处理失败：{reason}", flush=True)
+                reason = str(result) if isinstance(result, CleaningError) else error_reason(result)
+                sn = order_sn(records[number]) or "未提供"
+                print(f"第 {number} 行处理失败，order_sn={sn}：{reason}", flush=True)
             elif isinstance(result, BaseException):
                 raise result
             else:
@@ -258,9 +276,14 @@ def main() -> None:
 if __name__ == "__main__":
     """
     PYTHONPATH=. python medical/data_utils/raw_data_clear/piao_clean_withai.py \
-  --input medical/processed_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
+  --input medical/processed_data/doctor_677_朴炳奎/medical_records_labeled_failed.jsonl \
   --reclean \
   --batchsize 10 \
   --limit 100
+
+    PYTHONPATH=. python medical/data_utils/raw_data_clear/piao_clean_withai.py \
+  --input medical/processed_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
+  --batchsize 10 \
+  --limit 1700
     """
     main()
