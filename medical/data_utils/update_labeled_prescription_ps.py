@@ -26,11 +26,12 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import re
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_FLOOR
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from functools import lru_cache
 
 from pathlib import Path
@@ -82,7 +83,10 @@ HANDWRITTEN_DOCTOR_NAMES = {"朴炳奎", "张宗岐"}
 HANDWRITTEN_DOCTOR_IDS = {
     str(doctor_id) for doctor_id, name in DOCTORS_MAPPING.items() if name in HANDWRITTEN_DOCTOR_NAMES
 }
-# 与 piao_clean.py 已有的复方展开规则一致；每味药继承原药品的剂量、单位和煎法。
+WEST_DOCTORS = {"于振宣", "刘兴志", "史大卓", "张文彭", "张雪亮", "李佩文", "李方洁", "杨宇飞", "高秀梅"}
+WEST_DOCTOR_IDS = {str(k) for k, name in DOCTORS_MAPPING.items() if name in WEST_DOCTORS}
+PROCESS_BY_METHOD = {"制膏": "膏方", "打粉": "粉剂"}
+COUNTED_TYPES = {"中成药", "西药"}
 
 
 RecordKey = tuple[str, str]
@@ -264,9 +268,23 @@ def _granule_factors() -> dict[str, Decimal]:
     return factors
 
 
+@lru_cache(maxsize=1)
+def _west_source(path: Path):
+    return xiqu.prepare_prescription_data(path)
+
+
+@lru_cache(maxsize=1)
+def _reversal_source(path: Path):
+    frame = _west_source(path)
+    orders = frame.loc[frame["_reversed"], "_mzh"]
+    # 同门诊的有效处方也用于区分红冲后重开，以及已经清理过的标注。
+    affected = frame[frame["_mzh"].isin(orders)]
+    return {key: rows for key, rows in affected.groupby("_mzh", sort=False)}
+
+
 @lru_cache(maxsize=2)
 def _granule_source(path: Path):
-    frame = xiqu.prepare_prescription_data(path)
+    frame = xiqu.active_prescription_rows(_west_source(path))
     herbs = frame[frame["_category"].isin(xiqu.HERBAL_CATEGORIES)]
     columns = ["_mzh", "_fee_date", "_rx_no", "项目名称", "单量"]
     return {key: rows for key, rows in herbs[columns].groupby("_mzh", sort=False)}
@@ -339,12 +357,488 @@ def convert_granule_doses(
     )
 
 
+def _drug_signature(prescription: dict) -> tuple:
+    """按药名、用量比较整张处方，忽略排列顺序但保留重复药味。"""
+    # 这里只筛选候选整方：10 和 "10.0" 等价；任一药名或用量无法比较，整张不参与分组。
+    # 不把总剂数和处方号放入分组键，才能识别分开开具的同方（如 16 剂和 14 剂）。
+    pairs = []
+    for drug in prescription["drugs"]:
+        name = _text(drug.get("drug_name"))
+        try:
+            number = Decimal(_text(drug.get("drug_num")))
+        except InvalidOperation:
+            return ()
+        if not name or not number.is_finite():
+            return ()
+        pairs.append((name, number))
+    return tuple(sorted(pairs))
+
+
+def _dose_fields(ps: dict) -> tuple[int, str, str]:
+    """核对三个剂数字段，生成保留原频次的描述模板。"""
+    dosage = _text(ps.get("dosage"))
+    limit = _text(ps.get("use_limit"))
+    desc = _text(ps.get("usage_desc"))
+    # 同一张处方的三个字段是对同一总剂数的不同描述，不相加。允许缺项，但已填值不能冲突。
+    counts = set()
+    frequencies = set()
+    if dosage:
+        match = re.fullmatch(r"(?:共)?(\d+)\s*剂?", dosage)
+        if not match:
+            raise ValueError("dosage 格式不明确")
+        counts.add(int(match[1]))
+    if limit:
+        # 例如 16_2 表示共 16 剂、每日 2 次，后缀不是剂数的倍数。
+        match = re.fullmatch(r"(\d+)(?:_(\d+))?", limit)
+        if not match:
+            raise ValueError("use_limit 格式不明确")
+        counts.add(int(match[1]))
+        if match[2]:
+            frequencies.add(match[2])
+    if desc:
+        match = re.match(r"^(?:共\s*)?(\d+)\s*剂", desc)
+        if not match:
+            raise ValueError("usage_desc 总剂数不明确")
+        counts.add(int(match[1]))
+        # 只替换开头的剂数，保留后面的频次、服法及标点，供跨处方比较和回填。
+        desc = desc[:match.start(1)] + "{total}" + desc[match.end(1):]
+        frequency = xiqu.build_use_limit(_text(ps["usage_desc"])).partition("_")[2]
+        if "每天一剂" in desc:
+            frequency = "1"
+        if frequency:
+            frequencies.add(frequency)
+    if len(counts) != 1 or 0 in counts or len(frequencies) > 1:
+        raise ValueError("剂数缺失、为零或剂数与频次不一致")
+    return counts.pop(), next(iter(frequencies), ""), desc or "共{total}剂"
+
+
+def _check_instructions(group: list[dict]) -> None:
+    for field in ("drug_process_name", "decocting_method", "usage_type", "doctor_advice", "produce_merchant"):
+        if len({_text(p.get(field)) for p in group}) > 1:
+            raise ValueError(f"{field} 不同")
+
+
+def _combined_doses(group: list[dict]) -> dict:
+    """药名和每剂用量相同只是候选条件；整组通过校验才返回要更新的三个字段。"""
+    if any(p.get("drug_process_name") not in {"饮片", "膏方", "粉剂"} for p in group):
+        raise ValueError("非可合并草药处方")
+    # 先核对整张处方的剂型、煎法、用法、医嘱和厂家，再逐味核对单位、特殊煎法。
+    _check_instructions(group)
+    details = {
+        tuple(sorted(
+            (_text(d["drug_name"]), Decimal(_text(d["drug_num"])), _text(d.get("unit")), _text(d.get("decoction_name")))
+            for d in p["drugs"]
+        ))
+        for p in group
+    }
+    if len(details) > 1:
+        raise ValueError("药品单位或特殊煎法不同")
+    return _total_dose_fields(group)
+
+
+def _total_dose_fields(group: list[dict]) -> dict:
+    doses = [_dose_fields(p) for p in group]
+    # 频次和说明模板都必须相同。即使频次数值相同，“每日两次”和“每日2次”也不合并。
+    if len({(frequency, template) for _, frequency, template in doses}) > 1:
+        raise ValueError("用药频次或用量说明不同")
+    # 例如 16_2 + 14_2 得到 30_2；用第一张的书写格式回填总剂数，不累计每日次数。
+    total = str(sum(count for count, _, _ in doses))
+    _, frequency, template = doses[0]
+    dosage = _text(group[0].get("dosage"))
+    return {
+        "dosage": re.sub(r"\d+", total, dosage) if dosage else total,
+        "usage_desc": template.replace("{total}", total, 1),
+        "use_limit": f"{total}_{frequency}" if frequency else total,
+    }
+
+
+@lru_cache(maxsize=2)
+def _counted_source(path: Path) -> dict:
+    frame = xiqu.active_prescription_rows(_west_source(path))
+    counted = frame[frame["_category"].isin(xiqu.COUNT_BASED_CATEGORIES)]
+    return {key: rows for key, rows in counted.groupby("_mzh", sort=False)}
+
+
+def _counted_rows(doctor: str, order_sn: str, visit_time: str) -> list[dict]:
+    path = xiqu.DEFAULT_DATA_DIR / f"{doctor}.xlsx"
+    if not path.is_file():
+        logger.warning(f"order_sn={order_sn} 缺少西区收费表 {path}，保留原明细")
+        return []
+    source = _counted_source(path)
+    order = xiqu.get_base_order_no(order_sn, visit_time, source.keys())
+    rows = xiqu.select_prescriptions_for_record(
+        {"_mzh": order, "_visit_date": xiqu.visit_date(visit_time)}, source
+    )
+    return rows.to_dict("records")
+
+
+def _quantity(value: Any) -> Decimal:
+    try:
+        amount = Decimal(_text(value))
+    except InvalidOperation as exc:
+        raise ValueError("开具数量不是数字") from exc
+    if not amount.is_finite() or not amount:
+        raise ValueError("开具数量无效")
+    return amount
+
+
+def _active_entries(rows: list[dict], kind: str, name: str, keys: list[tuple]) -> list[int]:
+    """西区标注只含正常收费行。每笔红冲仅抵消同处方、同药、同单位和数量的一行。"""
+    charges = Counter()
+    reversals = Counter()
+    details = defaultdict(set)
+    rx_numbers = {key[0] for key in keys}
+    for row in rows:
+        if row["_rx_no"] not in rx_numbers or row["_drug_process_name"] != kind:
+            continue
+        if xiqu.clean_text(row["项目名称"]) != name:
+            continue
+        amount = _quantity(row["数量"])
+        key = (row["_rx_no"], xiqu.clean_text(row["单位"]), abs(amount))
+        status = xiqu.clean_text(row["收费标志"])
+        if status == "被红冲" and amount < 0:
+            reversals[key] += 1
+        elif status == "正常" and amount > 0:
+            charges[key] += 1
+        else:
+            raise ValueError("收费标志与数量正负不符")
+        details[key].add(tuple(xiqu.clean_text(row.get(k)) for k in ("规格", "剂量", "用法", "频次")))
+    if charges != Counter(keys) or not reversals <= charges or charges == reversals:
+        raise ValueError("西区收费明细与标注不一致、红冲无法配对或无有效数量")
+    active = []
+    for i, key in enumerate(keys):
+        if reversals[key]:
+            reversals[key] -= 1
+        else:
+            active.append(i)
+    active_details = set().union(*(details[keys[i]] for i in active))
+    if any(len(values) > 1 for values in details.values()) or len(active_details) > 1:
+        raise ValueError("西区原表规格、剂量、用法或频次不同")
+    return active
+
+
+def _counted_dose_fields(group: list[dict]) -> dict:
+    """只累计独立单药处方的明确总剂数，保留每次几片等服药说明。"""
+    if any(len(p["drugs"]) != 1 for p in group):
+        if len({tuple(_text(p.get(k)) for k in ("use_limit", "usage_desc", "dosage")) for p in group}) > 1:
+            raise ValueError("多药处方的用量说明不同")
+        return {}
+    counts = [{} for _ in group]
+    for field, pattern in (
+        ("use_limit", r"\d+(?:_\d+)?$"),
+        ("usage_desc", r"(?:共\s*)?\d+\s*剂"),
+        ("dosage", r"(?:共)?\d+\s*剂?$"),
+    ):
+        values = [_text(p.get(field)) for p in group]
+        if all(re.match(pattern, value) for value in values):
+            for count, value in zip(counts, values, strict=True):
+                count[field] = value
+        elif len(set(values)) > 1:
+            raise ValueError(f"{field} 用量说明不同")
+    if not counts[0]:
+        return {}
+    totals = _total_dose_fields(counts)
+    return {key: totals[key] for key in counts[0]}
+
+
+def _combine_counted(
+    group: list[dict], drugs: list[dict], rows: list[dict] | None
+) -> tuple[int, int, dict, dict]:
+    """汇总开具数量，不用单次剂量、频次或包装数推算药品数量。"""
+    keys = [
+        (_text(p.get("prescription_order_id")), _text(d.get("unit") or d.get("unit_name")), _quantity(d.get("drug_num")))
+        for p, d in zip(group, drugs, strict=True)
+    ]
+    if any(not unit or amount <= 0 for _, unit, amount in keys):
+        raise ValueError("单位缺失或开具数量非正")
+    active = list(range(len(keys)))
+    if rows is not None:
+        active = _active_entries(rows, group[0]["drug_process_name"], _text(drugs[0]["drug_name"]), keys)
+    first = active[0]
+    if len(active) == 1:
+        return first, len(keys) - 1, drugs[first], {}
+    if len({keys[i][1] for i in active}) > 1:
+        raise ValueError("药品单位不同")
+    for field in ("spec", "spec_name", "drug_spec", "spec_number", "dosage", "use_limit_text", "produce_merchant"):
+        if len({_text(drugs[i].get(field)) for i in active}) > 1:
+            raise ValueError(f"药品 {field} 不同")
+    effective = [group[i] for i in active]
+    _check_instructions(effective)
+    fields = _counted_dose_fields(effective)
+    total = sum(keys[i][2] for i in active)
+    if isinstance(drugs[first]["drug_num"], str):
+        number = format(total.normalize(), "f")
+    else:
+        number = int(total) if total == int(total) else float(total)
+    return first, len(keys) - len(active), {**drugs[first], "drug_num": number}, fields
+
+
+def process_duplicate_prescriptions(
+    prescriptions: list[dict], *, order_sn: str, merge: bool = False, stats: Counter | None = None,
+    west_doctor: str = "", visit_time: str = "",
+) -> list[dict]:
+    """同一病历内草药按整方合并剂数，中成药、西药按同类同名明细合并开具量。"""
+    # 分组范围仅限本条病历。中成药和西药另按药品明细统计，不计入“重复整方”。
+    groups = defaultdict(list)
+    counted = defaultdict(list)
+    for i, ps in enumerate(prescriptions):
+        kind = _text(ps.get("drug_process_name"))
+        if kind in COUNTED_TYPES:
+            for j, drug in enumerate(ps["drugs"]):
+                if name := _text(drug.get("drug_name")):
+                    counted[kind, name].append((i, j))
+        elif len(prescriptions) > 1 and (signature := _drug_signature(ps)):
+            groups[signature].append(i)
+    duplicates = [indices for indices in groups.values() if len(indices) > 1]
+    repeated = {key: locs for key, locs in counted.items() if len(locs) > 1}
+    if not duplicates and not repeated:
+        return prescriptions
+    if stats is None:
+        stats = Counter()
+    stats["重复病历"] += 1
+    stats["重复组"] += len(duplicates)
+    stats["同名药组"] += len(repeated)
+    logger.info(f"order_sn={order_sn} 重复整方 {len(duplicates)} 组，中成药/西药同名明细 {len(repeated)} 组")
+    removed = set()
+    for n, indices in enumerate(duplicates, 1):
+        group = [prescriptions[i] for i in indices]
+        for i, p in zip(indices, group, strict=True):
+            logger.info(
+                f"order_sn={order_sn} 第{n}组 第{i + 1}张 prescription_order_id={p.get('prescription_order_id')} "
+                f"use_limit={p.get('use_limit')!r} drug_process_name={p.get('drug_process_name')!r} "
+                f"usage_type={p.get('usage_type')!r} dosage={p.get('dosage')!r} "
+                f"usage_desc={p.get('usage_desc')!r} decocting_method={p.get('decocting_method')!r}"
+            )
+        try:
+            fields = _combined_doses(group)
+        except ValueError as exc:
+            # 一张不符合就保留整组，不从中挑选部分处方合并。
+            logger.warning(f"order_sn={order_sn} 第{n}组保留原处方：{exc}")
+            continue
+        # “可合并”只表示校验通过。--merge-duplicates 控制内存合并，--dry-run 控制是否落盘或写库。
+        stats["可合并组"] += 1
+        if merge:
+            # 保留 ps 中第一张的处方号及每味药的 drug_num，仅更新 dosage、usage_desc、use_limit。
+            group[0].update(fields)
+            removed.update(indices[1:])
+            stats["合并组"] += 1
+        action = "合并" if merge else "可合并（仅检查）"
+        logger.info(f"order_sn={order_sn} 第{n}组{action}：{fields}")
+    rows = _counted_rows(west_doctor, order_sn, visit_time) if repeated and west_doctor else None
+    drop = defaultdict(set)
+    for (kind, name), locations in repeated.items():
+        group = [prescriptions[i] for i, _ in locations]
+        drugs = [prescriptions[i]["drugs"][j] for i, j in locations]
+        context = f"order_sn={order_sn} drug_process_name={kind} drug_name={name}"
+        for p, drug in zip(group, drugs, strict=True):
+            logger.info(
+                f"{context} prescription_order_id={p.get('prescription_order_id')} "
+                f"use_limit={p.get('use_limit')!r} usage_type={p.get('usage_type')!r} dosage={p.get('dosage')!r} "
+                f"drug_num={drug.get('drug_num')} unit={drug.get('unit') or drug.get('unit_name')}"
+            )
+        try:
+            first, reversed_count, combined, fields = _combine_counted(group, drugs, rows)
+        except ValueError as exc:
+            logger.warning(f"{context} 保留原明细：{exc}")
+            continue
+        stats["可合并同名药组"] += 1
+        stats["匹配红冲明细"] += reversed_count
+        if merge:
+            i, j = locations[first]
+            prescriptions[i]["drugs"][j] = combined
+            prescriptions[i].update(fields)
+            for index, (i, j) in enumerate(locations):
+                if index != first:
+                    drop[i].add(j)
+            stats["合并同名药组"] += 1
+        action = "合并" if merge else "可合并（仅检查）"
+        logger.info(
+            f"{context} {action}：红冲 {reversed_count} 行，保留处方号={group[first].get('prescription_order_id')} "
+            f"drug_num={combined['drug_num']} unit={combined.get('unit') or combined.get('unit_name')}"
+        )
+    for i, indices in drop.items():
+        ps = prescriptions[i]
+        ps["drugs"] = [d for j, d in enumerate(ps["drugs"]) if j not in indices]
+        if not ps["drugs"]:
+            removed.add(i)
+    return [ps for i, ps in enumerate(prescriptions) if i not in removed]
+
+
+def _west_item_key(name: Any, amount: Any) -> tuple[str, str]:
+    name = _text(name)
+    if name.endswith("配方颗粒"):
+        name = re.split(r"[（(]", name.removesuffix("配方颗粒"), maxsplit=1)[0].strip()
+    return name, xiqu.normalize_number(amount)
+
+
+def _annotated_item_key(drug: dict) -> tuple[str, str]:
+    amount = drug.get("origin_drug_num")
+    return _west_item_key(drug.get("drug_name"), drug.get("drug_num") if amount in (None, "") else amount)
+
+
+def _source_item_key(row: dict) -> tuple[str, str]:
+    column = "数量" if row["_category"] in xiqu.COUNT_BASED_CATEGORIES else "单量"
+    return _west_item_key(row["项目名称"], row[column])
+
+
+def _reversal_indices(drugs: list[dict], rows: list[dict]) -> set[int]:
+    """按有效份数扣减，避免重复运行时再次扣减已核销或重新开具的明细。"""
+    if all(row["_reversed"] for row in rows):
+        return set(range(len(drugs)))
+    counted = rows[0]["_category"] in xiqu.COUNT_BASED_CATEGORIES
+    source = defaultdict(list)
+    for row in rows:
+        unit = xiqu.clean_text(row["单位"]) if counted else ""
+        source[(*_source_item_key(row), unit)].append(row["_reversed"])
+    labels = defaultdict(list)
+    for i, drug in enumerate(drugs):
+        unit = _text(drug.get("unit") or drug.get("unit_name")) if counted else ""
+        labels[(*_annotated_item_key(drug), unit)].append(i)
+
+    removed = set()
+    for key, flags in source.items():
+        if not any(flags):
+            continue
+        indices = labels.get(key, [])
+        # 饮片可能已经换算成克；只有同名药在原表和标注均只有一种用量时才能按药名回退。
+        if not counted and not indices and sum(k[0] == key[0] for k in source) == 1:
+            matches = [values for k, values in labels.items() if k[0] == key[0]]
+            if len(matches) == 1:
+                indices = matches[0]
+        active = len(flags) - sum(flags)
+        if active < len(indices) <= len(flags):
+            removed.update(indices[:len(indices) - active])
+    return removed
+
+
+def _prescription_drugs(prescription: dict) -> list[dict]:
+    items = prescription.get("prescription_items") or {}
+    return items.get("drugs", prescription.get("drugs", items.get("drugList", [])))
+
+
+def _format_ps_preview(ps: list[dict]) -> str:
+    """每张处方单独一行，按原顺序显示药名和数量，保留重复药品。"""
+    lines = []
+    for p in ps:
+        number = _text(p.get("prescription_order_id")) or "未编号"
+        kind = _text(p.get("drug_process_name")) or "未分类"
+        details = "，".join(
+            f"{_text(d.get('drug_name')) or '未命名'} {_text(d.get('drug_num')) or '-'}"
+            for d in _prescription_drugs(p)
+        )
+        lines.append(f"  处方号={number} [{kind}] {details or '无药品'}")
+    return "\n".join(lines) or "  无处方"
+
+
+def _filter_west_reversals(
+    ps: list[dict], *, doctor: str, order_sn: str, visit_time: str, stats: Counter | None,
+    preview_location: str = "",
+) -> list[dict]:
+    """核销发生在颗粒换算和重复合并前，不依赖是否启用同方合并。"""
+    if not ps or not order_sn or order_sn.startswith("ZX"):
+        return ps
+    if not visit_time and not xiqu.normalize_outpatient_no(order_sn).isdecimal():
+        return ps
+    path = xiqu.DEFAULT_DATA_DIR / f"{doctor}.xlsx"
+    if not path.is_file():
+        logger.warning(f"order_sn={order_sn} 缺少西区收费表 {path}，无法核对红冲")
+        return ps
+    source = _reversal_source(path)
+    order = xiqu.get_base_order_no(order_sn, visit_time, source.keys())
+    if not order:
+        return ps
+    frame = xiqu.select_prescriptions_for_record(
+        {"_mzh": order, "_visit_date": xiqu.visit_date(visit_time)}, source
+    )
+    if frame.empty or not frame["_reversed"].any():
+        return ps
+
+    groups = {
+        key: rows.to_dict("records")
+        for key, rows in frame.groupby(["_rx_no", "_drug_process_name"], sort=False)
+    }
+    reserved = {_text(p.get("prescription_order_id")) for p in ps}
+    result = []
+    changed = False
+    for p in ps:
+        items = p.get("prescription_items") or {}
+        drugs = _prescription_drugs(p)
+        rx = _text(p.get("prescription_order_id"))
+        kind = _text(p.get("drug_process_name"))
+        compatible = {kind}
+        if kind in {"饮片", "颗粒", "膏方", "粉剂"}:
+            compatible.update(("饮片", "颗粒"))
+        if kind == "保健品":
+            compatible.update(("中成药", "西药"))
+        key = (rx, kind)
+        if key not in groups:
+            matches = [k for k in groups if k[0] == rx and k[1] in compatible]
+            if len(matches) == 1:
+                key = matches[0]
+        if key not in groups and (not rx or (rx.isdecimal() and int(rx) < len(ps))):
+            # 旧标注可能只有本地编号。相同重开处方先对应有效的一张，再对应被冲销的一张。
+            signature = Counter(map(_annotated_item_key, drugs))
+            matches = []
+            for candidate, lines in groups.items():
+                if candidate[0] in reserved or candidate[1] not in compatible:
+                    continue
+                amounts = Counter(map(_source_item_key, lines))
+                if signature == amounts:
+                    matches.append(candidate)
+            if matches:
+                key = min(matches, key=lambda k: sum(row["_reversed"] for row in groups[k]))
+        rows = groups.pop(key, None)
+        if not rows or not any(row["_reversed"] for row in rows):
+            result.append(p)
+            continue
+        removed = _reversal_indices(drugs, rows)
+        if not removed:
+            result.append(p)
+            continue
+        changed = True
+        kept = [drug for i, drug in enumerate(drugs) if i not in removed]
+        if kept:
+            if "drugs" in items or "drugs" not in p:
+                field = "drugs" if "drugs" in items else "drugList"
+                p = {**p, "prescription_items": {**items, field: kept}}
+            else:
+                p = {**p, "drugs": kept}
+            result.append(p)
+        if stats is not None:
+            stats["红冲明细"] += len(removed)
+            stats["整张红冲"] += int(not kept)
+        logger.info(
+            f"order_sn={order_sn} prescription_order_id={key[0]} drug_process_name={kind} "
+            f"红冲剔除 {len(removed)} 条，保留 {len(kept)} 条"
+        )
+    if changed and stats is not None:
+        stats["红冲病历"] += 1
+    if changed and preview_location:
+        # 只展示核销这一步的差异，不混入后续剂型、颗粒换算或同方合并。
+        print(
+            f"\n[西区红冲预览] {preview_location} 医生={doctor} order_sn={order_sn} "
+            f"处方数={len(ps)} -> {len(result)}\n"
+            f"红冲前 ps：\n{_format_ps_preview(ps)}\n"
+            f"红冲后 ps：\n{_format_ps_preview(result)}",
+            flush=True,
+        )
+    return result
+
+
 def format_labeled_prescriptions(
-    ps: Any, *, order_sn: str, doctor_id: int, visit_time: str = ""
+    ps: Any, *, order_sn: str, doctor_id: int, visit_time: str = "", doctor_name: str = "",
+    merge_duplicates: bool = False, stats: Counter | None = None, preview_location: str = "",
 ) -> list[dict[str, Any]]:
     """兼容二期标注文件中的原始、已格式化及混合处方，禁止缺失值清空数据库."""
     if not isinstance(ps, list):
         raise ValueError(f"order_sn={order_sn} 标注 ps 必须是数组，不能缺失或为 null")
+    west_doctor = DOCTORS_MAPPING[int(doctor_id)] if _text(doctor_id) in WEST_DOCTOR_IDS else _text(doctor_name)
+    west = west_doctor in WEST_DOCTORS
+    if west:
+        ps = _filter_west_reversals(
+            ps, doctor=west_doctor, order_sn=order_sn, visit_time=visit_time, stats=stats,
+            preview_location=preview_location,
+        )
     result = format_ps(ps, order_sn=order_sn)
     for prescription in result:
         # 缺号时 format_ps 在单条病历内从 0 编号，不能拿本地序号查西区处方号。
@@ -353,7 +847,16 @@ def format_labeled_prescriptions(
             prescription, doctor_id=doctor_id, order_sn=order_sn, visit_time=visit_time,
             rx_no=number if number >= len(result) else None,
         )
-    return result
+        if west and (process := PROCESS_BY_METHOD.get(_text(prescription.get("decocting_method")))):
+            if stats is not None and prescription.get("drug_process_name") != process:
+                stats[process] += 1
+            prescription["drug_process_name"] = process
+    if stats is not None:
+        _count_conversions(ps, result, stats)
+    return process_duplicate_prescriptions(
+        result, order_sn=order_sn, merge=merge_duplicates, stats=stats,
+        west_doctor=west_doctor if west else "", visit_time=visit_time,
+    )
 
 
 
@@ -371,7 +874,9 @@ def restore_summary_prescription(prescription: dict[str, Any]) -> None:
     prescription.pop("prescription_summary")
 
 
-def format_handwritten_prescriptions(ps: Any, *, order_sn: str, doctor_id: int) -> list[dict[str, Any]]:
+def format_handwritten_prescriptions(
+    ps: Any, *, order_sn: str, doctor_id: int, merge_duplicates: bool = False, stats: Counter | None = None
+) -> list[dict[str, Any]]:
     """将手写标注药品统一输出到 ps[].drugs，优先读取嵌套药品.
 
     先将旧版处方转换为顶层药品数组，再执行药名清洗。
@@ -401,7 +906,7 @@ def format_handwritten_prescriptions(ps: Any, *, order_sn: str, doctor_id: int) 
 
         result.append(cleaned)
     assign_prescription_order_ids(result)
-    return result
+    return process_duplicate_prescriptions(result, order_sn=order_sn, merge=merge_duplicates, stats=stats)
 
 
 def get_labeled_prescription_processor(
@@ -420,6 +925,10 @@ def get_labeled_prescription_processor(
 def build_update_plan(
     labeled_records: Mapping[RecordKey, LabeledRecord],
     raw_prescriptions: Mapping[RecordKey, RawPrescription],
+    *,
+    merge_duplicates: bool = False,
+    stats: Counter | None = None,
+    dry_run: bool = False,
 ) -> list[PrescriptionUpdate]:
     """按医生路由标注 ps 处理函数，其他医生使用原始 ps，建立更新计划."""
     updates: list[PrescriptionUpdate] = []
@@ -429,8 +938,15 @@ def build_update_plan(
             source_path = labeled.path
             position = labeled.line_number
             try:
-                options = {"visit_time": labeled.visit_time} if processor is format_labeled_prescriptions else {}
-                formatted_ps = processor(labeled.ps, doctor_id=labeled.doctor_id, order_sn=labeled.order_sn, **options)
+                options = {}
+                if processor is format_labeled_prescriptions:
+                    options.update(visit_time=labeled.visit_time, doctor_name=labeled.doctor_name)
+                    if dry_run:
+                        options["preview_location"] = f"{source_path}:{position}"
+                formatted_ps = processor(
+                    labeled.ps, doctor_id=labeled.doctor_id, order_sn=labeled.order_sn,
+                    merge_duplicates=merge_duplicates, stats=stats, **options
+                )
             except Exception as exc:
                 raise ValueError(
                     f"标注处方格式化失败: doctor_id={key[0]}, order_sn={key[1]}, 文件={source_path} 第 {position} 行"
@@ -598,8 +1114,7 @@ def _count_conversions(before: list[dict], after: list[dict], stats: Counter) ->
     for old, new in zip(before, after, strict=True):
         if old.get("drug_process_name") not in ("饮片", "颗粒"):
             continue
-        items = old.get("prescription_items") or {}
-        drugs = items.get("drugs", old.get("drugs", items.get("drugList", [])))
+        drugs = _prescription_drugs(old)
         for drug, result in zip(drugs, new["drugs"], strict=True):
             unit = _text(drug.get("unit") or drug.get("unit_name")).lower()
             if _is_granule(drug):
@@ -618,6 +1133,7 @@ def process_prescription_file(
     doctor_ids: set[str] | None = None,
     dry_run: bool = False,
     stats: Counter | None = None,
+    merge_duplicates: bool = False,
 ) -> tuple[int, int]:
     """按医生路由清理指定文件，仅替换 ps，原子写入输出文件；返回总数和处理数."""
     for path in (input_path, output_path):
@@ -659,12 +1175,13 @@ def process_prescription_file(
                     options = {}
                     if processor is format_labeled_prescriptions:
                         options["visit_time"] = record.get("created_at") or record.get("start_time")
-                    original = record.get("ps")
+                        options["doctor_name"] = record.get("doctor_name", "")
+                        if dry_run:
+                            options["preview_location"] = f"{input_path}:{position}"
                     record["ps"] = processor(
-                        original, doctor_id=record.get("doctor_id"), order_sn=_text(record.get("order_sn")), **options
+                        record.get("ps"), doctor_id=record.get("doctor_id"), order_sn=_text(record.get("order_sn")),
+                        merge_duplicates=merge_duplicates, stats=stats, **options
                     )
-                    if stats is not None and processor is format_labeled_prescriptions:
-                        _count_conversions(original, record["ps"], stats)
                 except Exception as exc:
                     logger.error(exc)
                     raise ValueError(f"{input_path} 第 {position} 条记录处方处理失败") from exc
@@ -732,6 +1249,22 @@ def load_file_updates(path: Path, doctor_ids: set[str] | None) -> list[Prescript
     return updates
 
 
+def _print_prescription_stats(stats: Counter) -> None:
+    print(
+        f"西区红冲：涉及 {stats['红冲病历']} 条病历，剔除 {stats['红冲明细']} 条明细，"
+        f"其中整张移除 {stats['整张红冲']} 张处方"
+    )
+    print(f"西区剂型修正：制膏转膏方 {stats['膏方']} 张，打粉转粉剂 {stats['粉剂']} 张")
+    print(
+        f"重复病历 {stats['重复病历']} 条；重复整方 {stats['重复组']} 组，"
+        f"可合并 {stats['可合并组']} 组，本次合并 {stats['合并组']} 组"
+    )
+    print(
+        f"中成药/西药同名明细 {stats['同名药组']} 组，"
+        f"可合并 {stats['可合并同名药组']} 组，本次合并 {stats['合并同名药组']} 组"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="用原始病历处方格式更新标注表的 ps 字段")
     parser.add_argument("--labeled-dir", type=Path, default=DEFAULT_LABELED_DIR)
@@ -746,7 +1279,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="只处理指定医生；可重复传入。默认处理标注目录中的所有医生",
     )
     parser.add_argument("--batch-size", type=int, default=100)
-    parser.add_argument("--dry-run", action="store_true", help="只匹配和格式化，不更新数据库")
+    parser.add_argument("--merge-duplicates", action="store_true", help="合并草药同方剂数和中成药、西药同名开具数量")
+    parser.add_argument("--dry-run", action="store_true", help="预览处理结果及西区红冲前后的药名和数量，不写病历或数据库")
     parser.add_argument("--yes", action="store_true", help="确认将格式化后的 ps 写入数据库")
     return parser
 
@@ -769,15 +1303,23 @@ def main() -> None:
 
 #  重新update 标注表中的ps字段
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_164_李佩文/medical_records_labeled.jsonl \
-  --output-file medical/labeled_data/doctor_164_李佩文/medical_records_labeled.jsonl \
-  --doctor-id 164 \
+  --input-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
+  --doctor-id 181 \
   --yes
 
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_403_李方洁/medical_records_labeled.jsonl \
-  --output-file medical/labeled_data/doctor_403_李方洁/medical_records_labeled.jsonl \
-  --doctor-id 403 \
+  --input-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl\
+  --doctor-id 181 \
+  --dry-run
+  
+# 预览合并处方
+PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
+  --input-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
+  --doctor-id 181 \
+  --merge-duplicates \
   --dry-run
 
     """
@@ -791,7 +1333,8 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
             parser.error("--input-file 和 --output-file 必须同时指定")
         stats = Counter()
         total, processed = process_prescription_file(
-            args.input_file, args.output_file, doctor_ids=doctor_ids, dry_run=args.dry_run, stats=stats
+            args.input_file, args.output_file, doctor_ids=doctor_ids, dry_run=args.dry_run, stats=stats,
+            merge_duplicates=args.merge_duplicates,
         )
         if args.dry_run:
             print(f"文件预览完成：共 {total} 条，处理 {processed} 条，未写入输出文件")
@@ -799,6 +1342,7 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
             print(f"文件处理完成：共 {total} 条，处理 {processed} 条，输出至 {args.output_file}")
         for name in ("配方颗粒", "普通单位转克"):
             print(f"本次{name}换算：{stats[name + '病历']} 条病历，{stats[name + '明细']} 条药品明细")
+        _print_prescription_stats(stats)
         if "新增处方号" in stats:
             print(f"新增处方号：{stats['新增处方号']}，参与本地编号：{stats['本地编号处方']}")
         if args.yes and not args.dry_run:
@@ -820,7 +1364,11 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
         if get_labeled_prescription_processor(labeled.doctor_id, labeled.doctor_name) is None
     }
     raw_prescriptions = load_raw_prescriptions(args.raw_dir, raw_keys) if raw_keys else {}
-    updates = build_update_plan(labeled_records, raw_prescriptions)
+    stats = Counter()
+    updates = build_update_plan(
+        labeled_records, raw_prescriptions, merge_duplicates=args.merge_duplicates, stats=stats, dry_run=args.dry_run
+    )
+    _print_prescription_stats(stats)
     print(
         f"匹配完成：标注记录 {len(labeled_records)} 条，"
         f"二期标注来源 {len(labeled_records) - len(raw_keys)} 条，"

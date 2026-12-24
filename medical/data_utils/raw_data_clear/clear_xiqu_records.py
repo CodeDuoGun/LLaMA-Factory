@@ -24,7 +24,7 @@ import stat
 import sys
 import tempfile
 from collections import Counter, OrderedDict, defaultdict
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -41,14 +41,16 @@ from medical.data_utils.prescription_output import assign_prescription_order_ids
 
 DEFAULT_DATA_DIR = PROJECT_ROOT / "medical/data/二期西区"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "medical/processed_data"
-ALLOWED_CATEGORIES = {"中成药费", "中草药费", "中草药颗粒费", "西药费"}
-COUNT_BASED_CATEGORIES = {"中成药费", "西药费"}
+COUNT_BASED_CATEGORIES = {"中成药费", "西药费", "保健品费", "保健品"}
 HERBAL_CATEGORIES = {"中草药费", "中草药颗粒费"}
+ALLOWED_CATEGORIES = COUNT_BASED_CATEGORIES | HERBAL_CATEGORIES
 DRUG_PROCESS_NAMES = {
     "中成药费": "中成药",
     "中草药费": "饮片",
     "中草药颗粒费": "颗粒",
     "西药费": "西药",
+    "保健品费": "保健品",
+    "保健品": "保健品",
 }
 DRUG_PROCESS_NAMES_BY_COOKING_METHOD = {
     "颗粒": "颗粒",
@@ -450,7 +452,53 @@ def prepare_record_data(path: Path) -> pd.DataFrame:
     return records.reset_index(drop=True)
 
 
-def prepare_prescription_data(path: Path) -> pd.DataFrame:
+def mark_reversed_charges(rows: pd.DataFrame) -> pd.DataFrame:
+    """一笔负数红冲只抵消一笔相同的正常收费；重开和未冲销的同方不能一起删除。"""
+    rows = rows.copy()
+    rows["_reversed"] = False
+    reversed_rows = rows["收费标志"].eq("被红冲")
+    if not reversed_rows.any():
+        return rows
+
+    # 红冲可能跨收费日，按原开嘱而非收费时间核对。草药的单量和剂数在红冲行仍为正。
+    fields = (
+        "_mzh", "_rx_no", "_category", "开嘱时间", "项目代码", "项目名称", "规格", "单位", "单量", "剂数",
+    )
+    candidates = rows[rows["_rx_no"].isin(rows.loc[reversed_rows, "_rx_no"])]
+    charges = defaultdict(list)
+    refunds = Counter()
+    for index, row in candidates.iterrows():
+        try:
+            amount = Decimal(clean_text(row.get("数量")))
+        except InvalidOperation:
+            continue
+        if not amount.is_finite() or not amount:
+            continue
+        key = tuple(clean_text(row.get(field)) for field in fields) + (abs(amount),)
+        if row["收费标志"] == "被红冲" and amount < 0:
+            refunds[key] += 1
+        elif row["收费标志"] == "正常" and amount > 0:
+            charges[key].append(index)
+
+    cancelled = [index for key, count in refunds.items() for index in charges[key][:count]]
+    rows.loc[cancelled, "_reversed"] = True
+    unmatched = int(reversed_rows.sum()) - len(cancelled)
+    if unmatched:
+        print(f"[西区] {unmatched} 条红冲无法配对，未扣除对应正常明细")
+    return rows
+
+
+def active_prescription_rows(rows: pd.DataFrame) -> pd.DataFrame:
+    """保留就诊匹配所需的原始正数行，组装处方及换算时只取有效明细。"""
+    if rows.empty or "收费标志" not in rows:
+        return rows
+    if "_reversed" not in rows:
+        rows = mark_reversed_charges(rows)
+    return rows[rows["收费标志"].eq("正常") & ~rows["_reversed"]]
+
+
+def prepare_prescription_data(path: Path, *, include_reversals: bool = False) -> pd.DataFrame:
+    """先在整张收费表上核销，再按就诊日期匹配；全额冲销也保留就诊索引。"""
     prescriptions = read_excel_table(path)
     require_columns(prescriptions, PRESCRIPTION_REQUIRED_COLUMNS, path)
     prescriptions["_mzh"] = prescriptions["门诊号"].map(normalize_outpatient_no)
@@ -470,10 +518,11 @@ def prepare_prescription_data(path: Path) -> pd.DataFrame:
     charge_dates = pd.to_datetime(charge_values, errors="coerce")
     fee_dates = order_dates.combine_first(charge_dates)
     prescriptions["_fee_date"] = fee_dates.dt.date
+    prescriptions["收费标志"] = prescriptions["收费标志"].map(clean_text)
     prescriptions = prescriptions[
         prescriptions["_mzh"].ne("")
         & prescriptions["_category"].isin(ALLOWED_CATEGORIES)
-        & prescriptions["收费标志"].map(clean_text).eq("正常")
+        & prescriptions["收费标志"].isin(["正常", "被红冲"])
     ].copy()
     has_count_based_drugs = prescriptions["_category"].isin(COUNT_BASED_CATEGORIES).any()
     if "数量" not in prescriptions.columns and has_count_based_drugs:
@@ -481,6 +530,9 @@ def prepare_prescription_data(path: Path) -> pd.DataFrame:
     has_herbal_drugs = prescriptions["_category"].isin(HERBAL_CATEGORIES).any()
     if "单量" not in prescriptions.columns and has_herbal_drugs:
         raise ValueError(f"{path} 中有中草药处方，但缺少用于 drug_num 的“单量”列")
+    prescriptions = mark_reversed_charges(prescriptions)
+    if not include_reversals:
+        prescriptions = prescriptions[prescriptions["收费标志"].eq("正常")]
     return prescriptions.reset_index(drop=True)
 
 
@@ -523,7 +575,7 @@ def herbal_dose_grams(spec: str, amount: str) -> Decimal | None:
 
 
 def build_drug_entry(row: pd.Series) -> dict[str, Any]:
-    """中草药饮片和颗粒按规格换算为克，无法换算时保留原单量和单位。"""
+    """中成药和西药取本次开具的数量、单位；饮片和颗粒按规格换算单量。"""
     category = clean_text(row.get("_category"))
     drug_num_column = "数量" if category in COUNT_BASED_CATEGORIES else "单量"
     drug_num = normalize_number(row.get(drug_num_column))
@@ -544,6 +596,7 @@ def build_drug_entry(row: pd.Series) -> dict[str, Any]:
 
 def aggregate_prescriptions(rows: pd.DataFrame, treatment_plan: Any) -> list[dict[str, Any]]:
     """按处方和药品加工类型组装 ps，保留中药、中成药和西药明细。"""
+    rows = active_prescription_rows(rows)
     if rows.empty:
         return []
 
@@ -716,7 +769,11 @@ def process_doctor(
 
     print(f"[{doctor_name}] 读取收费处方明细: {prescription_path}")
     prescriptions = prepare_prescription_data(prescription_path)
-    print(f"  保留药品明细: {len(prescriptions)}，门诊号数: {prescriptions['_mzh'].nunique()}")
+    reversed_count = int(prescriptions["_reversed"].sum())
+    print(
+        f"  保留药品明细: {len(prescriptions) - reversed_count}，已冲销: {reversed_count}，"
+        f"门诊号数: {prescriptions['_mzh'].nunique()}"
+    )
     fallback_count = int(
         (
             prescriptions["_cooking_method_fallback"]
