@@ -19,7 +19,11 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from medical.data_utils.prescription_output import assign_prescription_order_ids, ensure_prescription_order_id
+from medical.data_utils.prescription_output import (
+    assign_prescription_order_ids,
+    ensure_prescription_order_id,
+    is_online_inquiry,
+)
 from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu
 from medical.data_utils.raw_data_clear import clear_zongyuan_records as zy
 from medical.data_utils.raw_data_clear import reprocess_xiqu_ps, reprocess_zongyuan_ps
@@ -29,6 +33,43 @@ from medical.data_utils.raw_data_clear.reprocess_xiqu_order_sn import replace_to
 
 
 FIELD = "prescription_order_id"
+
+
+def _verify_online_group(group: list[dict], source: list[dict], *, order: str, location: str) -> None:
+    """线上多张处方可共用订单号，必须能核对到不同的原始处方。"""
+    from medical.data_utils.ai_medical_records import format_ps
+
+    number = group[0][FIELD]
+    kind = xiqu.clean_text(group[0].get("drug_process_name"))
+    candidates = [
+        p for p in source
+        if xiqu.clean_text(p.get(FIELD)) == str(number) and xiqu.clean_text(p.get("drug_process_name")) == kind
+    ]
+    context = f"{location} order_sn={order}, {FIELD}={number}, drug_process_name={kind}"
+    # 只用于校验，不把原始 id 写入标注，也不改写共享的 prescription_order_id。
+    for field in ("id", "order_sn"):
+        identifiers = [xiqu.clean_text(p.get(field)) for p in candidates]
+        if all(identifiers) and len(set(identifiers)) == len(candidates) and len(candidates) >= len(group):
+            break
+    else:
+        raise ValueError(f"{context} 无法确认不同的线上原始处方，取消写入")
+
+    # 标注常已丢失处方级 id 和 order_sn，按格式化后的药名、数量、单位逐张匹配，不能重复使用来源。
+    formatted = format_ps(candidates, order_sn=order)
+    remaining = list(zip(candidates, formatted, strict=True))
+    for item in group:
+        keys = {k: xiqu.clean_text(item.get(k)) for k in ("id", "order_sn") if xiqu.clean_text(item.get(k))}
+        signature = drug_signature(item)
+        for i, (raw, normalized) in enumerate(remaining):
+            if keys:
+                if not all(xiqu.clean_text(raw.get(k)) == value for k, value in keys.items()):
+                    continue
+            elif not signature or signature != drug_signature(normalized):
+                continue
+            remaining.pop(i)
+            break
+        else:
+            raise ValueError(f"{context} 线上处方无法与原始明细一一对应，取消写入")
 
 
 def match_ids(items: list[dict], source: list[dict]) -> int:
@@ -116,19 +157,32 @@ def prepare_backfill(
         order = str(record["order_sn"]).strip()
         items = record.get("ps") or []
         before = [p.get(FIELD) for p in items]
-        stats["本地编号处方"] += match_ids(items, json.loads(ref).get("ps") or [])
+        source = json.loads(ref).get("ps") or []
+        stats["本地编号处方"] += match_ids(items, source)
         after = [p[FIELD] for p in items]
+        online = is_online_inquiry(record.get("inquiry_method"), order)
+        verified = set()
         for index, ps in enumerate(items, 1):
             number = ps[FIELD]
             process = (ps.get("drug_process_name") or "").strip()
             key = (order, number, process)
             location = f"第 {i + 1} 行第 {index} 张处方"
+            if online and key in seen and seen[key][0] == i:
+                if key not in verified:
+                    group = [
+                        p for p in items
+                        if p[FIELD] == number and xiqu.clean_text(p.get("drug_process_name")) == process
+                    ]
+                    _verify_online_group(group, source, order=order, location=f"{path} 第 {i + 1} 行")
+                    verified.add(key)
+                    stats["线上共享处方号组"] += 1
+                continue
             if key in seen:
                 raise ValueError(
-                    f"{path} {seen[key]}与{location}存在重复组合："
+                    f"{path} {seen[key][1]}与{location}存在重复组合："
                     f"order_sn={order}, {FIELD}={number}, drug_process_name={process}，取消写入"
                 )
-            seen[key] = location
+            seen[key] = (i, location)
         stats["新增处方号"] += sum(a != b and not a for a, b in zip(before, after, strict=True))
         if before != after:
             lines[i] = replace_top_level_field(line, "ps", items)

@@ -249,4 +249,16 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    """
+    PYTHONPATH=. python medical/data_utils/raw_data_clear/piao_clean_withai.py \
+  --input medical/processed_data/doctor_168_张宗岐/medical_records_labeled.jsonl \
+  --reclean \
+  --batchsize 10 \
+  --limit 100
+
+    PYTHONPATH=. python medical/data_utils/raw_data_clear/piao_clean_withai.py \
+  --input medical/processed_data/doctor_168_张宗岐/medical_records_labeled.jsonl\
+  --batchsize 10 \
+  --limit 100
+    """
     main()

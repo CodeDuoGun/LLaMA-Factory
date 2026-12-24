@@ -17,6 +17,21 @@
 from typing import Any
 
 
+ONLINE_INQUIRY_METHODS = {"视频问诊", "图文问诊", "线上问诊", "极速问诊"}
+
+
+def is_online_inquiry(inquiry_method: Any, order_sn: Any = "") -> bool:
+    """以就诊方式为准，仅在旧病历缺少该字段时兼容原有的订单号规则。"""
+    method = str(inquiry_method or "").strip()
+    if method == "门诊":
+        return False
+    if method in ONLINE_INQUIRY_METHODS:
+        return True
+    if not method:
+        return str(order_sn or "").strip().startswith("ZX")
+    raise ValueError(f"order_sn={order_sn} 未识别的 inquiry_method={method!r}")
+
+
 def ensure_prescription_order_id(prescription: dict[str, Any]) -> None:
     """直接解析十进制处方号，避免长整数经过浮点数丢失精度。"""
     value = str(prescription.get("prescription_order_id") or "").strip()

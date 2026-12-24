@@ -31,8 +31,10 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from functools import lru_cache
+from io import BytesIO
 
 from pathlib import Path
 from typing import Any
@@ -48,7 +50,7 @@ from medical.data_utils.clear_tool import (clean_doctor_advice,
     map_offline_drug_names
     ) 
 from medical.utils.log import logger
-from medical.data_utils.prescription_output import assign_prescription_order_ids, flatten_prescription
+from medical.data_utils.prescription_output import assign_prescription_order_ids, flatten_prescription, is_online_inquiry
 from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu
 
 
@@ -86,7 +88,8 @@ HANDWRITTEN_DOCTOR_IDS = {
 WEST_DOCTORS = {"于振宣", "刘兴志", "史大卓", "张文彭", "张雪亮", "李佩文", "李方洁", "杨宇飞", "高秀梅"}
 WEST_DOCTOR_IDS = {str(k) for k, name in DOCTORS_MAPPING.items() if name in WEST_DOCTORS}
 PROCESS_BY_METHOD = {"制膏": "膏方", "打粉": "粉剂"}
-COUNTED_TYPES = {"中成药", "西药"}
+EQUIVALENT_HERBAL_METHODS = {"代煎", "自煎", "水冲服", "机械煎药"}
+COUNTED_TYPES = {"中成药", "西药", "保健品"}
 
 
 RecordKey = tuple[str, str]
@@ -104,6 +107,7 @@ class LabeledRecord:
     ps: list[dict[str, Any]] | None = None
     doctor_name: str = ""
     visit_time: str = ""
+    inquiry_method: str = ""
 
 
 @dataclass(frozen=True)
@@ -209,6 +213,7 @@ def load_labeled_records(root: Path, doctor_ids: set[str] | None = None) -> dict
                 ps=record.get("ps"),
                 doctor_name=_text(record.get("doctor_name")),
                 visit_time=_text(record.get("created_at") or record.get("start_time")),
+                inquiry_method=_text(record.get("inquiry_method")),
             )
 
     if not records:
@@ -413,8 +418,16 @@ def _dose_fields(ps: dict) -> tuple[int, str, str]:
 
 
 def _check_instructions(group: list[dict]) -> None:
-    for field in ("drug_process_name", "decocting_method", "usage_type", "doctor_advice", "produce_merchant"):
-        if len({_text(p.get(field)) for p in group}) > 1:
+    # 饮片仅在比较时忽略用法、医嘱并允许四种煎法互通，合并后保留第一张的原值。
+    herbal_slices = all(p.get("drug_process_name") == "饮片" for p in group)
+    fields = ("drug_process_name", "decocting_method", "produce_merchant")
+    if not herbal_slices:
+        fields += ("usage_type", "doctor_advice")
+    for field in fields:
+        values = {_text(p.get(field)) for p in group}
+        if herbal_slices and field == "decocting_method" and values <= EQUIVALENT_HERBAL_METHODS:
+            continue
+        if len(values) > 1:
             raise ValueError(f"{field} 不同")
 
 
@@ -422,7 +435,7 @@ def _combined_doses(group: list[dict]) -> dict:
     """药名和每剂用量相同只是候选条件；整组通过校验才返回要更新的三个字段。"""
     if any(p.get("drug_process_name") not in {"饮片", "膏方", "粉剂"} for p in group):
         raise ValueError("非可合并草药处方")
-    # 先核对整张处方的剂型、煎法、用法、医嘱和厂家，再逐味核对单位、特殊煎法。
+    # 处方级煎法可以等价，但每味药的单位、特殊煎法仍须逐一相同。
     _check_instructions(group)
     details = {
         tuple(sorted(
@@ -600,20 +613,14 @@ def process_duplicate_prescriptions(
     stats["同名药组"] += len(repeated)
     logger.info(f"order_sn={order_sn} 重复整方 {len(duplicates)} 组，中成药/西药同名明细 {len(repeated)} 组")
     removed = set()
-    for n, indices in enumerate(duplicates, 1):
+    for indices in duplicates:
         group = [prescriptions[i] for i in indices]
-        for i, p in zip(indices, group, strict=True):
-            logger.info(
-                f"order_sn={order_sn} 第{n}组 第{i + 1}张 prescription_order_id={p.get('prescription_order_id')} "
-                f"use_limit={p.get('use_limit')!r} drug_process_name={p.get('drug_process_name')!r} "
-                f"usage_type={p.get('usage_type')!r} dosage={p.get('dosage')!r} "
-                f"usage_desc={p.get('usage_desc')!r} decocting_method={p.get('decocting_method')!r}"
-            )
+        numbers = [_text(p.get("prescription_order_id")) for p in group]
         try:
             fields = _combined_doses(group)
         except ValueError as exc:
             # 一张不符合就保留整组，不从中挑选部分处方合并。
-            logger.warning(f"order_sn={order_sn} 第{n}组保留原处方：{exc}")
+            logger.warning(f"order_sn={order_sn} 处方号={numbers} 保留原处方：{exc}")
             continue
         # “可合并”只表示校验通过。--merge-duplicates 控制内存合并，--dry-run 控制是否落盘或写库。
         stats["可合并组"] += 1
@@ -622,20 +629,14 @@ def process_duplicate_prescriptions(
             group[0].update(fields)
             removed.update(indices[1:])
             stats["合并组"] += 1
-        action = "合并" if merge else "可合并（仅检查）"
-        logger.info(f"order_sn={order_sn} 第{n}组{action}：{fields}")
+        else:
+            logger.info(f"order_sn={order_sn} 处方号={numbers} 可合并（仅检查，未合并）：{fields}")
     rows = _counted_rows(west_doctor, order_sn, visit_time) if repeated and west_doctor else None
     drop = defaultdict(set)
     for (kind, name), locations in repeated.items():
         group = [prescriptions[i] for i, _ in locations]
         drugs = [prescriptions[i]["drugs"][j] for i, j in locations]
         context = f"order_sn={order_sn} drug_process_name={kind} drug_name={name}"
-        for p, drug in zip(group, drugs, strict=True):
-            logger.info(
-                f"{context} prescription_order_id={p.get('prescription_order_id')} "
-                f"use_limit={p.get('use_limit')!r} usage_type={p.get('usage_type')!r} dosage={p.get('dosage')!r} "
-                f"drug_num={drug.get('drug_num')} unit={drug.get('unit') or drug.get('unit_name')}"
-            )
         try:
             first, reversed_count, combined, fields = _combine_counted(group, drugs, rows)
         except ValueError as exc:
@@ -717,7 +718,7 @@ def _prescription_drugs(prescription: dict) -> list[dict]:
 
 
 def _format_ps_preview(ps: list[dict]) -> str:
-    """每张处方单独一行，按原顺序显示药名和数量，保留重复药品。"""
+    """逐张显示剂数、用法和煎法，药名和数量按原顺序拼接，保留重复药品。"""
     lines = []
     for p in ps:
         number = _text(p.get("prescription_order_id")) or "未编号"
@@ -726,16 +727,37 @@ def _format_ps_preview(ps: list[dict]) -> str:
             f"{_text(d.get('drug_name')) or '未命名'} {_text(d.get('drug_num')) or '-'}"
             for d in _prescription_drugs(p)
         )
-        lines.append(f"  处方号={number} [{kind}] {details or '无药品'}")
+        metadata = {key: p.get(key, "") for key in ("dosage", "usage_desc", "use_limit", "decocting_method")}
+        lines.append(f"  处方号={number} [{kind}] {metadata}\n    {details or '无药品'}")
     return "\n".join(lines) or "  无处方"
+
+
+def _print_ps_comparison(
+    before: list[dict], after: list[dict], *, location: str, doctor: str, order_sn: str,
+    reversal: tuple[list[dict], list[dict]] | None = None,
+) -> None:
+    """按病历一起打印原始、红冲和最终处方，避免将中间状态误认为合并结果。"""
+    if not location or (before == after and reversal is None):
+        return
+    sections = [
+        f"\n[处方处理明细] {location} 医生={doctor} order_sn={order_sn} 处方数={len(before)} -> {len(after)}",
+        f"处理前 ps：\n{_format_ps_preview(before)}",
+    ]
+    if reversal is not None:
+        charged, active = reversal
+        sections.extend([
+            f"红冲前 ps：\n{_format_ps_preview(charged)}",
+            f"红冲后 ps：\n{_format_ps_preview(active)}",
+        ])
+    sections.append(f"最终处理后 ps：\n{_format_ps_preview(after)}")
+    print("\n".join(sections), flush=True)
 
 
 def _filter_west_reversals(
     ps: list[dict], *, doctor: str, order_sn: str, visit_time: str, stats: Counter | None,
-    preview_location: str = "",
 ) -> list[dict]:
     """核销发生在颗粒换算和重复合并前，不依赖是否启用同方合并。"""
-    if not ps or not order_sn or order_sn.startswith("ZX"):
+    if not ps or not order_sn:
         return ps
     if not visit_time and not xiqu.normalize_outpatient_no(order_sn).isdecimal():
         return ps
@@ -807,37 +829,33 @@ def _filter_west_reversals(
         if stats is not None:
             stats["红冲明细"] += len(removed)
             stats["整张红冲"] += int(not kept)
-        logger.info(
-            f"order_sn={order_sn} prescription_order_id={key[0]} drug_process_name={kind} "
-            f"红冲剔除 {len(removed)} 条，保留 {len(kept)} 条"
-        )
     if changed and stats is not None:
         stats["红冲病历"] += 1
-    if changed and preview_location:
-        # 只展示核销这一步的差异，不混入后续剂型、颗粒换算或同方合并。
-        print(
-            f"\n[西区红冲预览] {preview_location} 医生={doctor} order_sn={order_sn} "
-            f"处方数={len(ps)} -> {len(result)}\n"
-            f"红冲前 ps：\n{_format_ps_preview(ps)}\n"
-            f"红冲后 ps：\n{_format_ps_preview(result)}",
-            flush=True,
-        )
     return result
 
 
 def format_labeled_prescriptions(
     ps: Any, *, order_sn: str, doctor_id: int, visit_time: str = "", doctor_name: str = "",
     merge_duplicates: bool = False, stats: Counter | None = None, preview_location: str = "",
+    original_ps: list[dict] | None = None, inquiry_method: str = "",
 ) -> list[dict[str, Any]]:
     """兼容二期标注文件中的原始、已格式化及混合处方，禁止缺失值清空数据库."""
     if not isinstance(ps, list):
         raise ValueError(f"order_sn={order_sn} 标注 ps 必须是数组，不能缺失或为 null")
     west_doctor = DOCTORS_MAPPING[int(doctor_id)] if _text(doctor_id) in WEST_DOCTOR_IDS else _text(doctor_name)
+    if is_online_inquiry(inquiry_method, order_sn):
+        # 线上一个处方订单可含不同子处方，只统一结构，不套用线下收费表核销和同方合并。
+        online_ps = format_ps(ps, order_sn=order_sn)
+        _print_ps_comparison(
+            original_ps if original_ps is not None else ps, online_ps,
+            location=preview_location, doctor=west_doctor or str(doctor_id), order_sn=order_sn,
+        )
+        return online_ps
     west = west_doctor in WEST_DOCTORS
+    before_reversal = ps
     if west:
         ps = _filter_west_reversals(
             ps, doctor=west_doctor, order_sn=order_sn, visit_time=visit_time, stats=stats,
-            preview_location=preview_location,
         )
     result = format_ps(ps, order_sn=order_sn)
     for prescription in result:
@@ -853,10 +871,16 @@ def format_labeled_prescriptions(
             prescription["drug_process_name"] = process
     if stats is not None:
         _count_conversions(ps, result, stats)
-    return process_duplicate_prescriptions(
+    final_ps = process_duplicate_prescriptions(
         result, order_sn=order_sn, merge=merge_duplicates, stats=stats,
         west_doctor=west_doctor if west else "", visit_time=visit_time,
     )
+    _print_ps_comparison(
+        original_ps if original_ps is not None else before_reversal, final_ps,
+        location=preview_location, doctor=west_doctor or str(doctor_id), order_sn=order_sn,
+        reversal=(before_reversal, ps) if before_reversal != ps else None,
+    )
+    return final_ps
 
 
 
@@ -875,7 +899,8 @@ def restore_summary_prescription(prescription: dict[str, Any]) -> None:
 
 
 def format_handwritten_prescriptions(
-    ps: Any, *, order_sn: str, doctor_id: int, merge_duplicates: bool = False, stats: Counter | None = None
+    ps: Any, *, order_sn: str, doctor_id: int, merge_duplicates: bool = False, stats: Counter | None = None,
+    preview_location: str = "",
 ) -> list[dict[str, Any]]:
     """将手写标注药品统一输出到 ps[].drugs，优先读取嵌套药品.
 
@@ -906,7 +931,9 @@ def format_handwritten_prescriptions(
 
         result.append(cleaned)
     assign_prescription_order_ids(result)
-    return process_duplicate_prescriptions(result, order_sn=order_sn, merge=merge_duplicates, stats=stats)
+    final_ps = process_duplicate_prescriptions(result, order_sn=order_sn, merge=merge_duplicates, stats=stats)
+    _print_ps_comparison(ps, final_ps, location=preview_location, doctor=str(doctor_id), order_sn=order_sn)
+    return final_ps
 
 
 def get_labeled_prescription_processor(
@@ -938,11 +965,11 @@ def build_update_plan(
             source_path = labeled.path
             position = labeled.line_number
             try:
-                options = {}
+                options = {"preview_location": f"{source_path}:{position}" + (" (预览)" if dry_run else "")}
                 if processor is format_labeled_prescriptions:
-                    options.update(visit_time=labeled.visit_time, doctor_name=labeled.doctor_name)
-                    if dry_run:
-                        options["preview_location"] = f"{source_path}:{position}"
+                    options.update(
+                        visit_time=labeled.visit_time, doctor_name=labeled.doctor_name, inquiry_method=labeled.inquiry_method
+                    )
                 formatted_ps = processor(
                     labeled.ps, doctor_id=labeled.doctor_id, order_sn=labeled.order_sn,
                     merge_duplicates=merge_duplicates, stats=stats, **options
@@ -1143,6 +1170,7 @@ def process_prescription_file(
     source = _iter_json_records(input_path)
     folder = input_path.parent.name.split("_", 2)
     snapshot = None
+    original_ps_by_line = {}
     if (
         input_path.suffix.lower() == ".jsonl" and len(folder) == 3 and folder[0] == "doctor"
         and folder[2] in PHASE2_DOCTOR_NAMES - HANDWRITTEN_DOCTOR_NAMES
@@ -1159,6 +1187,10 @@ def process_prescription_file(
         if prepared is None:
             raise ValueError(f"{input_path} 缺少对应院区源表，取消处理")
         snapshot, lines, summary = prepared
+        # 回填可能先改动处方号和单位。只为改动过的行取出文件原值，保留空行对应的行号。
+        for position, (raw, line) in enumerate(zip(BytesIO(snapshot), lines, strict=True), 1):
+            if line.strip() and raw != line.encode("utf-8"):
+                original_ps_by_line[position] = json.loads(raw).get("ps")
         if stats is not None:
             stats.update(summary)
         source = ((i, json.loads(line)) for i, line in enumerate(lines, 1) if line.strip())
@@ -1172,12 +1204,12 @@ def process_prescription_file(
                     record.get("doctor_id"), record.get("doctor_name", "")
                 ) or format_labeled_prescriptions
                 try:
-                    options = {}
+                    options = {"preview_location": f"{input_path}:{position}" + (" (预览)" if dry_run else "")}
                     if processor is format_labeled_prescriptions:
                         options["visit_time"] = record.get("created_at") or record.get("start_time")
                         options["doctor_name"] = record.get("doctor_name", "")
-                        if dry_run:
-                            options["preview_location"] = f"{input_path}:{position}"
+                        options["inquiry_method"] = record.get("inquiry_method", "")
+                        options["original_ps"] = original_ps_by_line.pop(position, None)
                     record["ps"] = processor(
                         record.get("ps"), doctor_id=record.get("doctor_id"), order_sn=_text(record.get("order_sn")),
                         merge_duplicates=merge_duplicates, stats=stats, **options
@@ -1213,8 +1245,11 @@ def process_prescription_file(
         if snapshot is not None and input_path.resolve() == output_path.resolve():
             if input_path.read_bytes() != snapshot:
                 raise RuntimeError(f"{input_path} 已被其他程序修改，取消写入")
+            backup_prefix = f"{input_path.name}."
+            if folder[2] in WEST_DOCTORS:
+                backup_prefix += f"红冲处理版本_{datetime.now():%Y%m%d_%H%M%S}_"
             with tempfile.NamedTemporaryFile(
-                dir=input_path.parent, prefix=input_path.name + ".", suffix=".bak", delete=False
+                dir=input_path.parent, prefix=backup_prefix, suffix=".bak", delete=False
             ) as backup:
                 backup.write(snapshot)
             print("备份", backup.name)
@@ -1250,6 +1285,8 @@ def load_file_updates(path: Path, doctor_ids: set[str] | None) -> list[Prescript
 
 
 def _print_prescription_stats(stats: Counter) -> None:
+    if stats["线上共享处方号组"]:
+        print(f"线上共享处方号：已核验并保留 {stats['线上共享处方号组']} 组不同子处方")
     print(
         f"西区红冲：涉及 {stats['红冲病历']} 条病历，剔除 {stats['红冲明细']} 条明细，"
         f"其中整张移除 {stats['整张红冲']} 张处方"
@@ -1280,7 +1317,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument("--merge-duplicates", action="store_true", help="合并草药同方剂数和中成药、西药同名开具数量")
-    parser.add_argument("--dry-run", action="store_true", help="预览处理结果及西区红冲前后的药名和数量，不写病历或数据库")
+    parser.add_argument("--dry-run", action="store_true", help="预览处方处理前后、红冲前后的明细，不写病历或数据库")
     parser.add_argument("--yes", action="store_true", help="确认将格式化后的 ps 写入数据库")
     return parser
 
@@ -1316,9 +1353,9 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   
 # 预览合并处方
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
-  --output-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
-  --doctor-id 181 \
+  --input-file medical/labeled_data/doctor_177_张文彭/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_177_张文彭/medical_records_labeled.jsonl\
+  --doctor-id 177 \
   --merge-duplicates \
   --dry-run
 

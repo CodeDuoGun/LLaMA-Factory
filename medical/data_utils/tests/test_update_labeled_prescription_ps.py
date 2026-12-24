@@ -14,12 +14,14 @@
 
 """Regression tests for prescription classification and duplicate dose totals."""
 
+import json
 from collections import Counter
 from copy import deepcopy
 
 import pytest
 
 from medical.data_utils import update_labeled_prescription_ps as updater
+from medical.data_utils.raw_data_clear import backfill_prescription_order_id as backfill
 
 
 def prescription(n, **changes):
@@ -34,6 +36,54 @@ def prescription(n, **changes):
     }
 
 
+@pytest.mark.parametrize("method", ["视频问诊", "图文问诊", "线上问诊", "极速问诊"])
+def test_online_method_keeps_separate_prescriptions_without_zx(method, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("线上问诊不应读取线下收费表")
+
+    monkeypatch.setattr(updater, "_filter_west_reversals", unexpected)
+    monkeypatch.setattr(updater, "convert_granule_doses", unexpected)
+    ps = [prescription(7, prescription_order_id=123, decocting_method="制膏") for _ in range(2)]
+    result = updater.format_labeled_prescriptions(
+        ps, doctor_id=177, order_sn="1234", inquiry_method=method, merge_duplicates=True
+    )
+    assert [(p["prescription_order_id"], p["drug_process_name"]) for p in result] == [(123, "饮片")] * 2
+
+
+def test_inquiry_method_overrides_prefix_and_preserves_legacy_routing():
+    assert not updater.is_online_inquiry(" 门诊 ", "ZX001")
+    assert updater.is_online_inquiry(None, "ZX001")
+    assert not updater.is_online_inquiry("", "123")
+    with pytest.raises(ValueError, match="inquiry_method"):
+        updater.is_online_inquiry("未知方式", "ZX001")
+
+
+@pytest.mark.parametrize("identity", ["id", "order_sn"])
+def test_shared_order_number_requires_distinct_online_sources(tmp_path, monkeypatch, identity):
+    path = tmp_path / "doctor_177_张文彭" / "medical_records_labeled.jsonl"
+    path.parent.mkdir()
+    (tmp_path / "张文彭.xlsx").touch()
+    first = prescription(7, prescription_order_id=123)
+    second = prescription(7, prescription_order_id=123, drugs=[{"drug_name": "三七粉", "drug_num": 3}])
+    record = {"order_sn": "12345", "inquiry_method": "视频问诊", "ps": [first, second]}
+    source = [{**second, identity: "2"}, {**first, identity: "1"}]
+
+    def prepare(*args, **kwargs):
+        return json.dumps(record).encode(), json.dumps({**record, "ps": source}).encode(), 1, 0
+
+    monkeypatch.setattr(backfill.reprocess_xiqu_ps, "prepare_file", prepare)
+    _, lines, stats = backfill.prepare_backfill(path, tmp_path, tmp_path)
+    assert json.loads(lines[0])["ps"] == record["ps"]
+    assert stats["线上共享处方号组"] == 1
+
+    record["ps"] = [first, first]
+    with pytest.raises(ValueError, match="一一对应"):
+        backfill.prepare_backfill(path, tmp_path, tmp_path)
+    record.update(order_sn="ZX123", inquiry_method="门诊", ps=[first, second])
+    with pytest.raises(ValueError, match="重复组合"):
+        backfill.prepare_backfill(path, tmp_path, tmp_path)
+
+
 @pytest.mark.parametrize(
     "doctor,method,expected", [(181, "制膏", "膏方"), ("177", "打粉", "粉剂"), (820, "制膏", "饮片")]
 )
@@ -44,7 +94,7 @@ def test_western_district_process(doctor, method, expected):
     assert result[0]["drug_process_name"] == expected
 
 
-def test_merge_keeps_first_id_and_frequency(monkeypatch):
+def test_merge_keeps_first_id_and_frequency(monkeypatch, capsys):
     logs = []
     monkeypatch.setattr(updater.logger, "info", logs.append)
     first = prescription(14, prescription_order_id=123)
@@ -53,7 +103,7 @@ def test_merge_keeps_first_id_and_frequency(monkeypatch):
     second["drugs"][0]["drug_num"] = "6.0"
     original = [first, second, prescription(7, dosage="7剂")]
     stats = Counter()
-    kwargs = dict(doctor_id=181, order_sn="sample", stats=stats, merge_duplicates=True)
+    kwargs = dict(doctor_id=181, order_sn="sample", stats=stats, merge_duplicates=True, preview_location="input:1")
     result = updater.format_labeled_prescriptions(original, **kwargs)
     assert len(result) == 1
     assert result[0]["prescription_order_id"] == 123
@@ -63,7 +113,46 @@ def test_merge_keeps_first_id_and_frequency(monkeypatch):
     assert result[0]["use_limit"] == "37_2"
     assert stats["合并组"] == 1
     assert updater.format_labeled_prescriptions(result, **kwargs) == result
-    assert sum("order_sn=sample" in line and "use_limit=" in line for line in logs) == 3
+    assert not any("第1组" in line or "第1张" in line for line in logs)
+    text = capsys.readouterr().out
+    assert text.count("[处方处理明细]") == 1
+    assert "红冲前" not in text and "红冲后" not in text
+    assert "处方数=3 -> 1" in text and "'use_limit': '37_2'" in text
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_preview_separates_original_reversal_and_final(monkeypatch, capsys, merge):
+    original = [prescription(14, prescription_order_id=number, decocting_method="自煎") for number in (0, 102)]
+    prepared = deepcopy(original)
+    prepared[0]["prescription_order_id"] = 101
+    prepared[0]["drugs"] *= 2
+    active = deepcopy(prepared)
+    active[0]["drugs"] = active[0]["drugs"][:2]
+    monkeypatch.setattr(updater, "_filter_west_reversals", lambda *args, **kwargs: active)
+    updater.format_labeled_prescriptions(
+        prepared, doctor_id=181, order_sn="sample", original_ps=original, preview_location="input:2",
+        merge_duplicates=merge,
+    )
+    text = capsys.readouterr().out
+    before, rest = text.split("红冲前 ps：")
+    charged, rest = rest.split("红冲后 ps：")
+    net, final = rest.split("最终处理后 ps：")
+    assert "处方号=0 " in before and "处方号=101 " in charged
+    assert charged.count("白术 10") == 3 and net.count("白术 10") == 2
+    assert "'use_limit': '28_2'" not in net
+    assert final.count("白术 10") == (1 if merge else 2)
+    if merge:
+        assert "{'dosage': '28', 'usage_desc': '共28剂，每日两次', 'use_limit': '28_2', 'decocting_method': '自煎'}" in final
+    else:
+        assert final.count("'use_limit': '14_2'") == 2
+
+
+def test_preview_fully_reversed(monkeypatch, capsys):
+    monkeypatch.setattr(updater, "_filter_west_reversals", lambda *args, **kwargs: [])
+    updater.format_labeled_prescriptions([prescription(7)], doctor_id=181, order_sn="sample", preview_location="input:3")
+    text = capsys.readouterr().out
+    assert "处方数=1 -> 0" in text
+    assert text.count("无处方") == 2
 
 
 @pytest.mark.parametrize("kind", ["保健品", "经验方"])
@@ -77,9 +166,8 @@ def test_excluded_types(kind):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"usage_type": "外用"},
         {"decocting_method": "代煎"},
-        {"doctor_advice": "饭后"},
+        {"produce_merchant": "另一厂家"},
         {"use_limit": "7_1"},
         {"dosage": "10"},
         {"use_limit": "", "usage_desc": ""},
@@ -91,6 +179,35 @@ def test_incompatible_prescriptions_are_preserved(changes):
     items = [prescription(7), prescription(7, **changes)]
     original = deepcopy(items)
     assert updater.process_duplicate_prescriptions(items, order_sn="test", merge=True) == original
+
+
+def test_herbal_slices_merge_equivalent_methods_and_keep_first_instructions():
+    first = prescription(16, prescription_order_id=123, decocting_method="自煎", doctor_advice="饭前")
+    ps = [first] + [
+        prescription(7, decocting_method=method, usage_type="水煎服", doctor_advice="饭后")
+        for method in ("代煎", "水冲服", "机械煎药")
+    ]
+    original = deepcopy(ps)
+    stats = Counter()
+    assert updater.process_duplicate_prescriptions(ps, order_sn="test", stats=stats) == original
+    assert stats["可合并组"] == 1
+    result = updater.process_duplicate_prescriptions(ps, order_sn="test", merge=True)
+    assert result == [{**original[0], "dosage": "37", "use_limit": "37_2", "usage_desc": "共37剂，每日两次"}]
+
+
+@pytest.mark.parametrize("difference", ["特殊煎法", "煎法不等价", "剂型不同", "频次不同"])
+def test_herbal_slices_still_require_matching_details(difference):
+    ps = [prescription(16, decocting_method="代煎"), prescription(14, decocting_method="自煎")]
+    if difference == "特殊煎法":
+        ps[1]["drugs"][0]["decoction_name"] = "先煎"
+    elif difference == "煎法不等价":
+        ps[1]["decocting_method"] = "另煎"
+    elif difference == "剂型不同":
+        ps[1]["drug_process_name"] = "膏方"
+    else:
+        ps[1].update(use_limit="14_1", usage_desc="共14剂，每日一次")
+    original = deepcopy(ps)
+    assert updater.process_duplicate_prescriptions(ps, order_sn="test", merge=True) == original
 
 
 def test_audit_only_and_missing_limit():
@@ -109,6 +226,20 @@ def counted(rx, amount, kind="中成药", **changes):
         "drugs": [{"drug_name": "三金片", "unit": "片", "drug_num": amount}],
         **changes,
     }
+
+
+@pytest.mark.parametrize("kind", ["膏方", "粉剂", "中成药", "西药"])
+@pytest.mark.parametrize("changes", [{"usage_type": "外用"}, {"doctor_advice": "饭后"}, {"decocting_method": "自煎"}])
+def test_other_types_keep_strict_instruction_checks(kind, changes):
+    if kind in {"中成药", "西药"}:
+        ps = [counted(101, 10, kind), counted(102, 12, kind)]
+    else:
+        ps = [prescription(7, drug_process_name=kind) for _ in range(2)]
+    for p in ps:
+        p["decocting_method"] = "代煎"
+    ps[1].update(changes)
+    original = deepcopy(ps)
+    assert updater.process_duplicate_prescriptions(ps, order_sn="test", merge=True) == original
 
 
 @pytest.mark.parametrize("kind", ["中成药", "西药"])

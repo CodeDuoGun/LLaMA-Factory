@@ -20,6 +20,7 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from medical.data_utils.prescription_output import is_online_inquiry
 from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu
 from medical.data_utils.raw_data_clear.reprocess_xiqu_order_sn import replace_top_level_field
 
@@ -54,6 +55,8 @@ def convert_lines(lines: list[str], source_dir: Path, doctor: str) -> Counter:
         if not line.strip():
             continue
         record = json.loads(line)
+        if is_online_inquiry(record.get("inquiry_method"), record.get("order_sn")):
+            continue
         items = [
             (process, drug, field)
             for process, drug, field in herbal_items(record)

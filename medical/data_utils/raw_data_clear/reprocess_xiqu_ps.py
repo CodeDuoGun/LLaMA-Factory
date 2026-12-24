@@ -27,6 +27,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from medical.data_utils.prescription_output import is_online_inquiry  # noqa: E402
 from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu  # noqa: E402
 from medical.data_utils.raw_data_clear.reprocess_xiqu_order_sn import replace_top_level_field  # noqa: E402
 
@@ -40,13 +41,16 @@ def prepare_file(path: Path, source_dir: Path, *, online_dir: Path | None = None
     card_to_patient = {}
     patient_to_card = {}
     seen_keys = set()
+    online_lines = set()
     for i, record in records:
         card = xiqu.normalize_patient_idcard(record.get("patient_idcard"))
         patient = xiqu.normalize_number(record.get("patient_id"))
         order = xiqu.clean_text(record.get("order_sn"))
-        if not card or not patient or not order:
+        if is_online_inquiry(record.get("inquiry_method"), order):
+            online_lines.add(i)
+        if not patient or not order or (i not in online_lines and not card):
             raise ValueError(f"{path}:{i + 1} 缺少患者证件号、patient_id 或 order_sn")
-        if card != "**" and (
+        if i not in online_lines and card != "**" and (
             card_to_patient.setdefault(card, patient) != patient or patient_to_card.setdefault(patient, card) != card
         ):
             raise ValueError(f"{path}:{i + 1} patient_id 与证件号映射不一致")
@@ -78,7 +82,8 @@ def prepare_file(path: Path, source_dir: Path, *, online_dir: Path | None = None
         source_index[key][encoded] = ps
 
     online = defaultdict(list)
-    if online_dir is not None and any(order.startswith("ZX") for _, order in seen_keys):
+    if online_lines:
+        online_dir = online_dir or source_dir.parent / "二期online"
         for file in online_dir.glob(f"{doctor}_*.json"):
             for row in json.loads(file.read_text(encoding="utf-8")):
                 online[xiqu.clean_text(row.get("order_sn"))].append(row)
@@ -88,7 +93,7 @@ def prepare_file(path: Path, source_dir: Path, *, online_dir: Path | None = None
     for i, record in records:
         patient = xiqu.normalize_number(record["patient_id"])
         order = xiqu.clean_text(record["order_sn"])
-        if online_dir is not None and order.startswith("ZX"):
+        if i in online_lines:
             matches = online.get(order, [])
             if len(matches) != 1:
                 raise ValueError(f"{path}:{i + 1} 匹配到 {len(matches)} 条线上订单，取消更新")
