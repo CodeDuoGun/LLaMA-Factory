@@ -87,6 +87,8 @@ HANDWRITTEN_DOCTOR_IDS = {
 }
 WEST_DOCTORS = {"于振宣", "刘兴志", "史大卓", "张文彭", "张雪亮", "李佩文", "李方洁", "杨宇飞", "高秀梅"}
 WEST_DOCTOR_IDS = {str(k) for k, name in DOCTORS_MAPPING.items() if name in WEST_DOCTORS}
+ZONGYUAN_MERGE_DOCTORS = {"钱彦方", "钱彦芳", "刘根尚", "冯春祥"}
+ZONGYUAN_MERGE_IDS = {str(k) for k, name in DOCTORS_MAPPING.items() if name in ZONGYUAN_MERGE_DOCTORS}
 PROCESS_BY_METHOD = {"制膏": "膏方", "打粉": "粉剂"}
 EQUIVALENT_HERBAL_METHODS = {"代煎", "自煎", "水冲服", "机械煎药"}
 COUNTED_TYPES = {"中成药", "西药", "保健品"}
@@ -362,7 +364,7 @@ def convert_granule_doses(
     )
 
 
-def _drug_signature(prescription: dict) -> tuple:
+def _drug_signature(prescription: dict, *, include_details: bool = False) -> tuple:
     """按药名、用量比较整张处方，忽略排列顺序但保留重复药味。"""
     # 这里只筛选候选整方：10 和 "10.0" 等价；任一药名或用量无法比较，整张不参与分组。
     # 不把总剂数和处方号放入分组键，才能识别分开开具的同方（如 16 剂和 14 剂）。
@@ -375,7 +377,11 @@ def _drug_signature(prescription: dict) -> tuple:
             return ()
         if not name or not number.is_finite():
             return ()
-        pairs.append((name, number))
+        if include_details:
+            unit = _text(drug.get("unit") or drug.get("unit_name"))
+            pairs.append((name, number, unit, _text(drug.get("decoction_name"))))
+        else:
+            pairs.append((name, number))
     return tuple(sorted(pairs))
 
 
@@ -449,10 +455,12 @@ def _combined_doses(group: list[dict]) -> dict:
     return _total_dose_fields(group)
 
 
-def _total_dose_fields(group: list[dict]) -> dict:
+def _total_dose_fields(group: list[dict], *, require_same_template: bool = True) -> dict:
     doses = [_dose_fields(p) for p in group]
-    # 频次和说明模板都必须相同。即使频次数值相同，“每日两次”和“每日2次”也不合并。
-    if len({(frequency, template) for _, frequency, template in doses}) > 1:
+    # 总院允许同一频次的不同书写方式，保留首张说明；其他流程仍要求模板一致。
+    if len({frequency for _, frequency, _ in doses}) > 1 or (
+        require_same_template and len({template for _, _, template in doses}) > 1
+    ):
         raise ValueError("用药频次或用量说明不同")
     # 例如 16_2 + 14_2 得到 30_2；用第一张的书写格式回填总剂数，不累计每日次数。
     total = str(sum(count for count, _, _ in doses))
@@ -584,6 +592,53 @@ def _combine_counted(
     else:
         number = int(total) if total == int(total) else float(total)
     return first, len(keys) - len(active), {**drugs[first], "drug_num": number}, fields
+
+
+def process_zongyuan_duplicate_prescriptions(
+    prescriptions: list[dict], *, order_sn: str, merge: bool = False, stats: Counter | None = None
+) -> list[dict]:
+    """总院按单病历的整方和等效煎法分组，只累加剂数，保留首张处方及其药品明细。"""
+    if len(prescriptions) < 2:
+        return prescriptions
+    groups = defaultdict(list)
+    for index, ps in enumerate(prescriptions):
+        kind = _text(ps.get("drug_process_name"))
+        if kind not in {"饮片", "颗粒", "膏方", "粉剂"}:
+            continue
+        details = _drug_signature(ps, include_details=True)
+        if not details:
+            continue
+        method = _text(ps.get("decocting_method"))
+        # 总院会在机械煎药后附包装规格，如“机械煎药（200ml*2）”。
+        if re.fullmatch(r"机械煎药\s*[（(]\s*\d+\s*ml\s*[*×x]\s*\d+\s*[）)]", method, re.I):
+            method = "机械煎药"
+        if method in EQUIVALENT_HERBAL_METHODS:
+            method = "机械煎药"
+        groups[kind, method, details].append(index)
+
+    if stats is None:
+        stats = Counter()
+    removed = set()
+    duplicates = [indices for indices in groups.values() if len(indices) > 1]
+    if duplicates:
+        stats["重复病历"] += 1
+    for indices in duplicates:
+        stats["重复组"] += 1
+        group = [prescriptions[i] for i in indices]
+        numbers = [p.get("prescription_order_id") for p in group]
+        try:
+            fields = _total_dose_fields(group, require_same_template=False)
+        except ValueError as exc:
+            logger.warning(f"order_sn={order_sn} 总院处方号={numbers} 保留原处方：{exc}")
+            continue
+        stats["可合并组"] += 1
+        if merge:
+            group[0].update(fields)
+            removed.update(indices[1:])
+            stats["合并组"] += 1
+        action = "已合并" if merge else "可合并（仅检查）"
+        logger.info(f"order_sn={order_sn} 总院处方号={numbers} {action}：{fields}")
+    return [ps for i, ps in enumerate(prescriptions) if i not in removed]
 
 
 def process_duplicate_prescriptions(
@@ -871,10 +926,15 @@ def format_labeled_prescriptions(
             prescription["drug_process_name"] = process
     if stats is not None:
         _count_conversions(ps, result, stats)
-    final_ps = process_duplicate_prescriptions(
-        result, order_sn=order_sn, merge=merge_duplicates, stats=stats,
-        west_doctor=west_doctor if west else "", visit_time=visit_time,
-    )
+    if _text(doctor_id) in ZONGYUAN_MERGE_IDS or _text(doctor_name) in ZONGYUAN_MERGE_DOCTORS:
+        final_ps = process_zongyuan_duplicate_prescriptions(
+            result, order_sn=order_sn, merge=merge_duplicates, stats=stats
+        )
+    else:
+        final_ps = process_duplicate_prescriptions(
+            result, order_sn=order_sn, merge=merge_duplicates, stats=stats,
+            west_doctor=west_doctor if west else "", visit_time=visit_time,
+        )
     _print_ps_comparison(
         original_ps if original_ps is not None else before_reversal, final_ps,
         location=preview_location, doctor=west_doctor or str(doctor_id), order_sn=order_sn,
@@ -944,7 +1004,7 @@ def get_labeled_prescription_processor(
     doctor_name = _text(doctor_name)
     if doctor_id in HANDWRITTEN_DOCTOR_IDS or doctor_name in HANDWRITTEN_DOCTOR_NAMES:
         return format_handwritten_prescriptions
-    if doctor_id in PHASE2_DOCTOR_IDS or doctor_name in PHASE2_DOCTOR_NAMES:
+    if doctor_id in PHASE2_DOCTOR_IDS or doctor_name in PHASE2_DOCTOR_NAMES | ZONGYUAN_MERGE_DOCTORS:
         return format_labeled_prescriptions
     return None
 
@@ -1353,10 +1413,11 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   
 # 预览合并处方
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_177_张文彭/medical_records_labeled.jsonl \
-  --output-file medical/labeled_data/doctor_177_张文彭/medical_records_labeled.jsonl\
-  --doctor-id 177 \
+  --input-file medical/labeled_data/doctor_953_钱彦方/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_953_钱彦方/medical_records_labeled.jsonl \
+  --doctor-id 953 \
   --merge-duplicates \
+  --yes
   --dry-run
 
     """

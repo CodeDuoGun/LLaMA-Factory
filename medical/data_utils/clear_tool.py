@@ -26,6 +26,7 @@ import copy
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DRUG_MAPPING_PATH = PROJECT_ROOT / "medical/data/主药品_20261214.xlsx"
+H_DRUG_MAPPING_PATH = Path(__file__).with_name("offline_drug_name_mapping_h.txt")
 UNMATCHED_DRUG_NAMES_PATH = PROJECT_ROOT / "medical/data/unmatched_drug_names.txt"
 _UNMATCHED_NAMES_LOCK = Lock()
 HEALTH_PRODUCT_DRUGS = frozenset({"参一胶囊", "益肺清化膏", "芪珍胶囊", "灵芝孢子粉"})
@@ -622,6 +623,24 @@ def _load_drug_name_mapping(path: Path) -> dict[str, str]:
     return aliases
 
 
+@lru_cache(maxsize=1)
+def _load_h_drug_mapping(path: Path) -> dict[tuple[str, str], str]:
+    """读取手工确认可替换的药名，空医生 ID 表示通用映射。"""
+    mapping = {}
+    with path.open(encoding="utf-8-sig") as source:
+        for number, line in enumerate(source, 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            fields = line.split()
+            if len(fields) not in (2, 3) or (len(fields) == 3 and not fields[2].isdecimal()):
+                raise ValueError(f"{path}:{number} 药名映射格式错误")
+            name, target = fields[:2]
+            key = (name, fields[2] if len(fields) == 3 else "")
+            if mapping.setdefault(key, target) != target:
+                raise ValueError(f"{path}:{number} 药名 {name} 的替换目标冲突")
+    return mapping
+
+
 def map_offline_drug_names(
     prescription: dict[str, Any],
     doctor_id: int | None,
@@ -630,7 +649,7 @@ def map_offline_drug_names(
     mapping_path: Path = DEFAULT_DRUG_MAPPING_PATH,
     apply_doctor_filter: bool = True,
 ) -> None:
-    """按药名去重，记录未匹配药名首次出现的订单号和医生 ID."""
+    """优先匹配主药品表，再查 h 映射，仍未命中时按药名去重记录订单号和医生 ID。"""
 
     if apply_doctor_filter and doctor_id in (168, 677) and _text(prescription.get("drug_process_name")) != "饮片":
         return
@@ -646,6 +665,9 @@ def map_offline_drug_names(
             if base:
                 name = drug["drug_name"] = base
         standard = mapping.get(name)
+        if standard is None and name:
+            replacements = _load_h_drug_mapping(H_DRUG_MAPPING_PATH)
+            standard = replacements.get((name, _text(doctor_id))) or replacements.get((name, ""))
         if standard is None:
             if name:
                 unmatched.append(" ".join(name.splitlines()))

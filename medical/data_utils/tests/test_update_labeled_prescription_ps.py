@@ -210,6 +210,50 @@ def test_herbal_slices_still_require_matching_details(difference):
     assert updater.process_duplicate_prescriptions(ps, order_sn="test", merge=True) == original
 
 
+@pytest.mark.parametrize("doctor_id, name", [(953, ""), (820, ""), (127, ""), (0, "钱彦芳")])
+def test_zongyuan_merges_equivalent_prescriptions_separately(doctor_id, name):
+    first = prescription(14, prescription_order_id=101, decocting_method="机械煎药（200ml*2）")
+    second = prescription(16, decocting_method="自煎", usage_desc="共16剂，每日2次", doctor_advice="饭后")
+    second["drugs"].reverse()
+    second["drugs"][0]["drug_num"] = "6.0"
+    paste = prescription(7, decocting_method="制膏", prescription_order_id=102)
+    kwargs = dict(doctor_id=doctor_id, doctor_name=name, order_sn="test", merge_duplicates=True)
+    stats = Counter()
+    result = updater.format_labeled_prescriptions([first, paste, second], stats=stats, **kwargs)
+    assert len(result) == 2
+    assert [p["prescription_order_id"] for p in result] == [101, 102]
+    assert result[0]["decocting_method"] == first["decocting_method"]
+    assert [d["drug_num"] for d in result[0]["drugs"]] == [10, 6]
+    assert (result[0]["dosage"], result[0]["usage_desc"], result[0]["use_limit"]) == ("30", "共30剂，每日两次", "30_2")
+    assert result[1]["use_limit"] == "7_2"
+    assert stats["合并组"] == 1
+    assert updater.format_labeled_prescriptions(result, **kwargs) == result
+
+
+def test_zongyuan_preview_and_separate_groups():
+    ps = [prescription(7, decocting_method=m) for m in ("代煎", "水冲服", "机械煎药(150ml×3)", "自煎")]
+    ps += [prescription(10, decocting_method="制膏"), prescription(5, decocting_method="制膏")]
+    original = deepcopy(ps)
+    stats = Counter()
+    assert updater.process_zongyuan_duplicate_prescriptions(ps, order_sn="test", stats=stats) == original
+    assert stats["可合并组"] == 2 and stats["合并组"] == 0
+    result = updater.process_zongyuan_duplicate_prescriptions(ps, order_sn="test", merge=True)
+    assert [p["use_limit"] for p in result] == ["28_2", "15_2"]
+
+
+@pytest.mark.parametrize("difference", ["drug_name", "drug_num", "unit", "decoction_name", "frequency", "invalid"])
+def test_zongyuan_keeps_incompatible_prescriptions(difference):
+    ps = [prescription(14, decocting_method="自煎"), prescription(7, decocting_method="代煎")]
+    if difference == "frequency":
+        ps[1].update(use_limit="7_1", usage_desc="共7剂，每日一次")
+    elif difference == "invalid":
+        ps[1]["dosage"] = "10"
+    else:
+        ps[1]["drugs"][0][difference] = {"drug_num": 20, "drug_name": "白芍", "unit": "袋", "decoction_name": "先煎"}[difference]
+    original = deepcopy(ps)
+    assert updater.process_zongyuan_duplicate_prescriptions(ps, order_sn="test", merge=True) == original
+
+
 def test_audit_only_and_missing_limit():
     ps = [prescription(n, use_limit="", usage_desc=f"共{n}剂，每天一剂") for n in (14, 16)]
     original = deepcopy(ps)
