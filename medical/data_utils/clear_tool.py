@@ -26,7 +26,7 @@ import copy
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DRUG_MAPPING_PATH = PROJECT_ROOT / "medical/data/主药品_20261214.xlsx"
-H_DRUG_MAPPING_PATH = Path(__file__).with_name("offline_drug_name_mapping_h.txt")
+H_DRUG_MAPPING_PATH = Path(__file__).with_name("offline_drug_name_mapping_h.xlsx")
 UNMATCHED_DRUG_NAMES_PATH = PROJECT_ROOT / "medical/data/unmatched_drug_names.txt"
 _UNMATCHED_NAMES_LOCK = Lock()
 HEALTH_PRODUCT_DRUGS = frozenset({"参一胶囊", "益肺清化膏", "芪珍胶囊", "灵芝孢子粉"})
@@ -625,19 +625,29 @@ def _load_drug_name_mapping(path: Path) -> dict[str, str]:
 
 @lru_cache(maxsize=1)
 def _load_h_drug_mapping(path: Path) -> dict[tuple[str, str], str]:
-    """读取手工确认可替换的药名，空医生 ID 表示通用映射。"""
-    mapping = {}
-    with path.open(encoding="utf-8-sig") as source:
-        for number, line in enumerate(source, 1):
-            if not line.strip() or line.lstrip().startswith("#"):
+    """读取 Excel 首张工作表中的手工药名映射，空医生 ID 表示通用映射。"""
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    mapping: dict[tuple[str, str], str] = {}
+    try:
+        rows = workbook.worksheets[0].iter_rows(values_only=True)
+        headers = [_text(value) for value in next(rows, ())]
+        columns = ("原药名", "替换药名", "doctor_id")
+        for column in columns:
+            if headers.count(column) != 1:
+                raise ValueError(f"药名映射表 {path} 缺少或重复列: {column}")
+        for number, row in enumerate(rows, 2):
+            fields = dict(zip(headers, row, strict=False))
+            name, target, doctor_id = (_text(fields.get(column)) for column in columns)
+            if not (name or target or doctor_id):
                 continue
-            fields = line.split()
-            if len(fields) not in (2, 3) or (len(fields) == 3 and not fields[2].isdecimal()):
+            if not name or not target or (doctor_id and not doctor_id.isdecimal()):
                 raise ValueError(f"{path}:{number} 药名映射格式错误")
-            name, target = fields[:2]
-            key = (name, fields[2] if len(fields) == 3 else "")
-            if mapping.setdefault(key, target) != target:
-                raise ValueError(f"{path}:{number} 药名 {name} 的替换目标冲突")
+            if mapping.setdefault((name, doctor_id), target) != target:
+                raise ValueError(f"{path}:{number} 药名 {name} 的替换目标冲突 (doctor_id={doctor_id})")
+    finally:
+        workbook.close()
     return mapping
 
 

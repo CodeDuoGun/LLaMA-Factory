@@ -19,6 +19,7 @@ from collections import Counter
 from copy import deepcopy
 
 import pytest
+from openpyxl import load_workbook
 
 from medical.data_utils import update_labeled_prescription_ps as updater
 from medical.data_utils.raw_data_clear import backfill_prescription_order_id as backfill
@@ -34,6 +35,63 @@ def prescription(n, **changes):
         "drugs": [{"drug_name": "白术", "drug_num": 10}, {"drug_name": "陈皮", "drug_num": 6}],
         **changes,
     }
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_handwritten_export_without_mapping(tmp_path, monkeypatch, dry_run):
+    def unexpected(*args, **kwargs):
+        pytest.fail("关闭映射后不应匹配主药品表")
+
+    monkeypatch.setattr(updater, "map_offline_drug_names", unexpected)
+    monkeypatch.setattr(updater, "HANDWRITTEN_DRUG_MAPPING", {677: False, 168: False})
+    export_dir = tmp_path / "medical" / "data"
+    monkeypatch.setattr(updater, "HANDWRITTEN_DRUG_EXPORT_DIR", export_dir)
+    path = tmp_path / "input.jsonl"
+    output = tmp_path / "out.jsonl"
+    records = [
+        {"doctor_id": 677, "ps": [prescription(7), prescription(7, drug_process_name="中成药", drugs=[{"drug_name": "排除"}])]},
+        {"doctor_id": "677", "ps": [prescription(7, drug_process_name="颗粒", drugs=[
+            {"drug_name": " 白术 "}, {"drug_name": "甘草"}, {"drug_name": " "},
+        ])]},
+        {"doctor_id": 168, "ps": [prescription(7, prescription_items={"drugs": [{"drug_name": "黄芪"}]})]},
+    ]
+    path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+    assert updater.process_prescription_file(path, output, dry_run=dry_run) == (3, 3)
+    assert output.exists() == (not dry_run)
+    for doctor, expected in [(677, ["白术", "陈皮", "甘草"]), (168, ["黄芪"])]:
+        book = load_workbook(export_dir / f"{doctor}_drugs.xlsx", read_only=True)
+        try:
+            assert list(book.active.values) == [("drug_name",), *((name,) for name in sorted(expected))]
+        finally:
+            book.close()
+
+
+def test_handwritten_master_mapping_per_doctor(tmp_path, monkeypatch):
+    calls = []
+
+    def mapper(ps, *, doctor_id, apply_doctor_filter, order_sn):
+        assert not apply_doctor_filter
+        calls.append((doctor_id, ps["drug_process_name"]))
+        ps["drugs"][0]["drug_name"] = "映射后"
+
+    monkeypatch.setattr(updater, "map_offline_drug_names", mapper)
+    monkeypatch.setattr(updater, "HANDWRITTEN_DRUG_EXPORT_DIR", tmp_path)
+    assert updater.HANDWRITTEN_DRUG_MAPPING[677] and updater.HANDWRITTEN_DRUG_MAPPING[168]
+    key = ("168", "sample")
+    labeled = updater.LabeledRecord(
+        key=key, doctor_id=168, order_sn="sample", path=tmp_path / "input.jsonl", line_number=1,
+        ps=[prescription(7, drug_process_name=kind) for kind in ("饮片", "颗粒", "保健品")],
+    )
+    monkeypatch.setitem(updater.HANDWRITTEN_DRUG_MAPPING, 677, False)
+    other = updater.LabeledRecord(
+        key=("677", "other"), doctor_id=677, order_sn="other", path=tmp_path / "other.jsonl", line_number=1,
+        ps=[prescription(7)],
+    )
+    updates = updater.build_update_plan({key: labeled, other.key: other}, {})
+    assert calls == [(168, "饮片"), (168, "颗粒")]
+    assert [p["drugs"][0]["drug_name"] for p in updates[0].ps] == ["映射后", "映射后", "白术"]
+    assert (tmp_path / "677_drugs.xlsx").is_file()
+    assert not (tmp_path / "168_drugs.xlsx").exists()
 
 
 @pytest.mark.parametrize("method", ["视频问诊", "图文问诊", "线上问诊", "极速问诊"])

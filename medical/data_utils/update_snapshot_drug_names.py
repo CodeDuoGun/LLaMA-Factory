@@ -31,9 +31,10 @@ from sqlalchemy import URL, create_engine, inspect
 TABLE = "mlops_external_history_record_snapshot"
 DB = "mlops_history_snapshot"
 SKIPPED_DOCTOR_IDS = {"168", "677"}
+SNAPSHOT_COLUMNS = "order_sn, doctor_id, payload"
 
 
-def drug_changes(payload, order_sn, mapper):
+def drug_changes(payload, order_sn, mapper, *, row_doctor_id=None):
     """返回 MySQL JSON_REPLACE 的路径和值，不重建处方或序列化整份病历。"""
     changes = []
     record_doctor_id = payload.get("doctor_id")
@@ -45,7 +46,12 @@ def drug_changes(payload, order_sn, mapper):
     if not isinstance(ps, list):
         raise ValueError("invalid_ps")
     for i, prescription in enumerate(ps):
-        doctor_id = prescription.get("doctor_id") or record_doctor_id
+        # 旧快照可能只在表列中存放医生 ID，优先保留处方和病历已有的值。
+        doctor_id = next(
+            (value for value in (prescription.get("doctor_id"), record_doctor_id, row_doctor_id)
+             if value is not None and str(value).strip().lower() not in {"", "none", "null"}),
+            None,
+        )
         if str(doctor_id).strip() in SKIPPED_DOCTOR_IDS:
             continue
         process = str(prescription.get("drug_process_name") or "").strip()
@@ -103,13 +109,13 @@ def batches(engine, keys, columns, args):
         size = min(remaining, args.batch_size) if remaining is not None else args.batch_size
         marks = ", ".join(["%s"] * len(keys))
         where = f"WHERE ({columns}) > ({marks})" if last else ""
-        sql = f"SELECT {columns}, order_sn, payload FROM {TABLE} {where} ORDER BY {columns} LIMIT %s"
+        sql = f"SELECT {columns}, {SNAPSHOT_COLUMNS} FROM {TABLE} {where} ORDER BY {columns} LIMIT %s"
         with engine.connect() as conn:
             rows = conn.exec_driver_sql(sql, (*last, size)).all()
         if not rows:
             return
         last = tuple(rows[-1][: len(keys)])
-        yield [(dict(zip(keys, row[: len(keys)], strict=True)), row[-2:]) for row in rows]
+        yield [(dict(zip(keys, row[: len(keys)], strict=True)), row[len(keys) :]) for row in rows]
         if remaining is not None:
             remaining -= len(rows)
 
@@ -121,11 +127,11 @@ class ConcurrentChangeError(RuntimeError):
 def process(engine, where, params, row, apply, mapper):
     if row is None:
         with engine.connect() as conn:
-            row = conn.exec_driver_sql(f"SELECT order_sn, payload FROM {TABLE} WHERE {where}", params).one()
-    order_sn, raw = row
+            row = conn.exec_driver_sql(f"SELECT {SNAPSHOT_COLUMNS} FROM {TABLE} WHERE {where}", params).one()
+    order_sn, row_doctor_id, raw = row
     if raw is None:
         return "unchanged"
-    changes = drug_changes(json.loads(raw), order_sn, mapper)
+    changes = drug_changes(json.loads(raw), order_sn, mapper, row_doctor_id=row_doctor_id)
     if not changes:
         return "unchanged"
     if not apply:
@@ -224,7 +230,7 @@ if __name__ == "__main__":
     python medical/data_utils/update_snapshot_drug_names.py \
     --batch-size 100 \
     --workers 4 \
-    --limit 100
+    --limit 70000
     2. 全表正式执行
     python medical/data_utils/update_snapshot_drug_names.py \
     --batch-size 500 \

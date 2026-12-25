@@ -85,6 +85,12 @@ HANDWRITTEN_DOCTOR_NAMES = {"朴炳奎", "张宗岐"}
 HANDWRITTEN_DOCTOR_IDS = {
     str(doctor_id) for doctor_id, name in DOCTORS_MAPPING.items() if name in HANDWRITTEN_DOCTOR_NAMES
 }
+# True：匹配主药品表；False：跳过映射，按医生导出饮片和颗粒的去重药名。
+HANDWRITTEN_DRUG_MAPPING = {
+    677: False,  # 朴炳奎
+    168: False,  # 张宗岐
+}
+HANDWRITTEN_DRUG_EXPORT_DIR = PROJECT_ROOT / "medical/data"
 WEST_DOCTORS = {"于振宣", "刘兴志", "史大卓", "张文彭", "张雪亮", "李佩文", "李方洁", "杨宇飞", "高秀梅"}
 WEST_DOCTOR_IDS = {str(k) for k, name in DOCTORS_MAPPING.items() if name in WEST_DOCTORS}
 ZONGYUAN_MERGE_DOCTORS = {"钱彦方", "钱彦芳", "刘根尚", "冯春祥"}
@@ -958,16 +964,44 @@ def restore_summary_prescription(prescription: dict[str, Any]) -> None:
     prescription.pop("prescription_summary")
 
 
+def _export_handwritten_drugs(exports: dict[int, set[str]]) -> None:
+    """每位医生的饮片、颗粒共用一份清单，整批处理成功后再替换旧文件。"""
+    if not exports:
+        return
+    from openpyxl import Workbook
+
+    for doctor_id, names in exports.items():
+        path = HANDWRITTEN_DRUG_EXPORT_DIR / f"{doctor_id}_drugs.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "药品名称"
+        sheet.append(["drug_name"])
+        for row, name in enumerate(sorted(names), 2):
+            sheet.cell(row, 1, name).data_type = "s"
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+        sheet.column_dimensions["A"].width = 36
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            temporary = Path(directory) / path.name
+            workbook.save(temporary)
+            temporary.replace(path)
+        print(f"饮片、颗粒去重药名 {len(names)} 个，已导出：{path}")
+
+
 def format_handwritten_prescriptions(
     ps: Any, *, order_sn: str, doctor_id: int, merge_duplicates: bool = False, stats: Counter | None = None,
-    preview_location: str = "",
+    preview_location: str = "", drug_exports: dict[int, set[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """将手写标注药品统一输出到 ps[].drugs，优先读取嵌套药品.
 
-    先将旧版处方转换为顶层药品数组，再执行药名清洗。
+    特殊药名清理和复方拆分后，按医生配置匹配主药品表或收集未映射的药名。
     """
     if not isinstance(ps, list):
         raise ValueError(f"order_sn={order_sn} 标注 ps 必须是数组，不能缺失或为 null")
+    doctor_id = int(doctor_id)
+    match_master_drugs = HANDWRITTEN_DRUG_MAPPING.get(doctor_id, True)
+    drug_names = drug_exports.setdefault(doctor_id, set()) if not match_master_drugs and drug_exports is not None else None
     result = []
     for index, prescription in enumerate(ps, start=1):
         if not isinstance(prescription, dict):
@@ -987,7 +1021,12 @@ def format_handwritten_prescriptions(
         clean_doctor_advice(cleaned)
         normalize_special_drugs(cleaned)
         expand_handwritten_drugs(cleaned, order_sn=order_sn)
-        map_offline_drug_names(cleaned, doctor_id=doctor_id, order_sn=order_sn)
+        if _text(cleaned.get("drug_process_name")) in {"饮片", "颗粒"}:
+            if match_master_drugs:
+                # 已按处方类型筛选，避免映射函数的手写医生默认过滤器跳过颗粒。
+                map_offline_drug_names(cleaned, doctor_id=doctor_id, order_sn=order_sn, apply_doctor_filter=False)
+            elif drug_names is not None:
+                drug_names.update(name for drug in cleaned["drugs"] if (name := _text(drug.get("drug_name"))))
 
         result.append(cleaned)
     assign_prescription_order_ids(result)
@@ -1019,6 +1058,7 @@ def build_update_plan(
 ) -> list[PrescriptionUpdate]:
     """按医生路由标注 ps 处理函数，其他医生使用原始 ps，建立更新计划."""
     updates: list[PrescriptionUpdate] = []
+    exports: dict[int, set[str]] = {}
     for key, labeled in labeled_records.items():
         processor = get_labeled_prescription_processor(labeled.doctor_id, labeled.doctor_name)
         if processor is not None:
@@ -1030,6 +1070,8 @@ def build_update_plan(
                     options.update(
                         visit_time=labeled.visit_time, doctor_name=labeled.doctor_name, inquiry_method=labeled.inquiry_method
                     )
+                elif processor is format_handwritten_prescriptions:
+                    options["drug_exports"] = exports
                 formatted_ps = processor(
                     labeled.ps, doctor_id=labeled.doctor_id, order_sn=labeled.order_sn,
                     merge_duplicates=merge_duplicates, stats=stats, **options
@@ -1058,6 +1100,7 @@ def build_update_plan(
                 raw_path=source_path,
             )
         )
+    _export_handwritten_drugs(exports)
     return updates
 
 
@@ -1227,6 +1270,7 @@ def process_prescription_file(
         if path.suffix.lower() not in {".json", ".jsonl"}:
             raise ValueError(f"输入和输出文件须为 JSON/JSONL: {path}")
     total = processed = 0
+    exports: dict[int, set[str]] = {}
     source = _iter_json_records(input_path)
     folder = input_path.parent.name.split("_", 2)
     snapshot = None
@@ -1270,6 +1314,8 @@ def process_prescription_file(
                         options["doctor_name"] = record.get("doctor_name", "")
                         options["inquiry_method"] = record.get("inquiry_method", "")
                         options["original_ps"] = original_ps_by_line.pop(position, None)
+                    elif processor is format_handwritten_prescriptions:
+                        options["drug_exports"] = exports
                     record["ps"] = processor(
                         record.get("ps"), doctor_id=record.get("doctor_id"), order_sn=_text(record.get("order_sn")),
                         merge_duplicates=merge_duplicates, stats=stats, **options
@@ -1283,6 +1329,7 @@ def process_prescription_file(
     if dry_run:
         for _ in records():
             pass
+        _export_handwritten_drugs(exports)
         return total, processed
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1313,6 +1360,7 @@ def process_prescription_file(
             ) as backup:
                 backup.write(snapshot)
             print("备份", backup.name)
+        _export_handwritten_drugs(exports)
         temporary_path.replace(output_path)
         temporary_path = None
     finally:
@@ -1413,11 +1461,10 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   
 # 预览合并处方
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_953_钱彦方/medical_records_labeled.jsonl \
-  --output-file medical/labeled_data/doctor_953_钱彦方/medical_records_labeled.jsonl \
-  --doctor-id 953 \
+  --input-file data/medical_records_ai.jsonl \
+  --output-file data/medical_records_ai.jsonl \
+  --doctor-id 168 \
   --merge-duplicates \
-  --yes
   --dry-run
 
     """
@@ -1435,7 +1482,7 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
             merge_duplicates=args.merge_duplicates,
         )
         if args.dry_run:
-            print(f"文件预览完成：共 {total} 条，处理 {processed} 条，未写入输出文件")
+            print(f"文件预览完成：共 {total} 条，处理 {processed} 条，未写入病历文件")
         else:
             print(f"文件处理完成：共 {total} 条，处理 {processed} 条，输出至 {args.output_file}")
         for name in ("配方颗粒", "普通单位转克"):
@@ -1464,7 +1511,8 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
     raw_prescriptions = load_raw_prescriptions(args.raw_dir, raw_keys) if raw_keys else {}
     stats = Counter()
     updates = build_update_plan(
-        labeled_records, raw_prescriptions, merge_duplicates=args.merge_duplicates, stats=stats, dry_run=args.dry_run
+        labeled_records, raw_prescriptions, merge_duplicates=args.merge_duplicates,
+        stats=stats, dry_run=args.dry_run,
     )
     _print_prescription_stats(stats)
     print(
