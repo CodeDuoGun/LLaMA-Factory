@@ -20,7 +20,6 @@ import argparse
 import asyncio
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -41,6 +40,11 @@ from medical.data_utils.raw_data_clear.clear_xiqu_withai import (  # noqa: E402
     build_record_payload,
     replace_jsonl_records,
     write_jsonl_atomic,
+)
+from medical.data_utils.raw_data_clear.handwritten_ai_utils import (  # noqa: E402
+    error_reason,
+    order_sn,
+    patient_context_records,
 )
 
 
@@ -91,24 +95,6 @@ def read_records(path: Path) -> tuple[list[str], dict[int, dict[str, Any]]]:
     return lines, records
 
 
-def order_sn(record: dict[str, Any]) -> str:
-    value = record.get("order_sn")
-    return str(value).strip() if value is not None else ""
-
-
-def patient_context_records(records: dict[int, dict[str, Any]]) -> dict[int, dict[str, Any]]:
-    """Group visits by the stable patient hash without changing stored raw fields."""
-    grouped: dict[int, dict[str, Any]] = {}
-    for number, record in records.items():
-        legacy_match = re.fullmatch(r"zhangzongqi_([0-9a-f]{12})_\d+", order_sn(record))
-        current_match = re.fullmatch(r"(\d{14})_(?:\d{4}-\d{2}-\d{2}|undated-\d{3})(?:_\d{3})?", order_sn(record))
-        if legacy_match or current_match:
-            grouped[number] = {**record, "patient_id": (legacy_match or current_match).group(1)}
-        else:
-            grouped[number] = {**record, "patient_id": record.get("patient_id") or None}
-    return grouped
-
-
 class CleaningError(Exception):
     """Identifies the failed prompt without including model output or patient data."""
 
@@ -128,7 +114,7 @@ async def clean_record(
         result = await cleaner.ainvoke([message_type(content=json.dumps(payload, ensure_ascii=False))])
         apply_result(record, result.output)
     except Exception as exc:
-        raise CleaningError(f"record_clear.txt ({type(exc).__name__})") from exc
+        raise CleaningError(f"record_clear.txt ({error_reason(exc)})") from exc
 
     try:
         extraction = build_clinical_extraction_payload(record)
@@ -138,7 +124,7 @@ async def clean_record(
         result = await extractor.ainvoke([message_type(content=json.dumps(extraction, ensure_ascii=False))])
         return apply_clinical_extraction_result(record, result.output)
     except Exception as exc:
-        raise CleaningError(f"extract_prompt.txt ({type(exc).__name__})") from exc
+        raise CleaningError(f"extract_prompt.txt ({error_reason(exc)})") from exc
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -156,16 +142,20 @@ async def run(args: argparse.Namespace) -> int:
         if missing:
             raise ValueError(f"未找到指定的 order_sn（{len(missing)} 个）")
     selected = []
+    skipped = 0
     for number, record in records.items():
         if not rerun_all:
             if requested and order_sn(record) not in requested:
                 continue
-            if not requested and any(field.startswith("ai_") for field in record):
+            if not requested and str(record.get("ai_patient_appeal") or "").strip():
+                skipped += 1
                 continue
-        selected.append(number)
-        if len(selected) == args.limit:
-            break
-    print(f"病历共 {len(records)} 条，本次处理 {len(selected)} 条", flush=True)
+        if args.limit is None or len(selected) < args.limit:
+            selected.append(number)
+    summary = f"病历共 {len(records)} 条"
+    if not reclean:
+        summary += f"，因 ai_patient_appeal 非空跳过 {skipped} 条"
+    print(f"{summary}，本次处理 {len(selected)} 条", flush=True)
     if not selected:
         return 0
     if not args.api_key:
@@ -208,8 +198,9 @@ async def run(args: argparse.Namespace) -> int:
         for number, result in zip(batch, results, strict=True):
             if isinstance(result, Exception):
                 failures.append(records[number])
-                reason = str(result) if isinstance(result, CleaningError) else type(result).__name__
-                print(f"第 {number} 行处理失败：{reason}", flush=True)
+                reason = str(result) if isinstance(result, CleaningError) else error_reason(result)
+                sn = order_sn(records[number]) or "未提供"
+                print(f"第 {number} 行处理失败，order_sn={sn}：{reason}", flush=True)
             elif isinstance(result, BaseException):
                 raise result
             else:

@@ -20,7 +20,6 @@ import argparse
 import asyncio
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -41,6 +40,11 @@ from medical.data_utils.raw_data_clear.clear_xiqu_withai import (  # noqa: E402
     build_record_payload,
     replace_jsonl_records,
     write_jsonl_atomic,
+)
+from medical.data_utils.raw_data_clear.handwritten_ai_utils import (  # noqa: E402
+    error_reason,
+    order_sn,
+    patient_context_records,
 )
 
 
@@ -91,43 +95,8 @@ def read_records(path: Path) -> tuple[list[str], dict[int, dict[str, Any]]]:
     return lines, records
 
 
-def order_sn(record: dict[str, Any]) -> str:
-    value = record.get("order_sn")
-    return str(value).strip() if value is not None else ""
-
-
-def visit_context_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Use a temporary grouping key only for legacy records without a patient ID."""
-    patient_id = record.get("patient_id")
-    if patient_id is not None and str(patient_id).strip():
-        return record
-    source_pdf = str(record.get("source_pdf") or "").strip()
-    if source_pdf:
-        stem = Path(source_pdf).stem
-    else:
-        match = re.fullmatch(r"(.+)_(?:\d{4}-\d{2}-\d{2}|undated-\d+)", order_sn(record))
-        if not match:
-            return record
-        stem = match.group(1)
-    return {**record, "patient_id": f"pdf:{stem}"}
-
-
 class CleaningError(Exception):
     """Identifies the failed prompt without including model output or patient data."""
-
-
-def error_reason(exc: Exception) -> str:
-    """Report validation paths and reasons without logging the model's input values."""
-    from pydantic import ValidationError
-
-    if not isinstance(exc, ValidationError):
-        return type(exc).__name__
-
-    details = []
-    for error in exc.errors():
-        path = ".".join(map(str, error["loc"])) or "<root>"
-        details.append(f"{path}: {error['msg']} [{error['type']}]")
-    return "ValidationError: " + "; ".join(details)
 
 
 async def clean_record(
@@ -216,7 +185,7 @@ async def run(args: argparse.Namespace) -> int:
             output_mode=StructuredOutputMode.JSON_OBJECT, validation_retries=1,
         ))
     stages = (agents[0], agents[1])
-    previous = build_previous_visit_contexts({n: visit_context_record(r) for n, r in records.items()})
+    previous = build_previous_visit_contexts(patient_context_records(records))
     success_count = failure_count = 0
     for start in range(0, len(selected), args.batchsize):
         batch = selected[start : start + args.batchsize]
