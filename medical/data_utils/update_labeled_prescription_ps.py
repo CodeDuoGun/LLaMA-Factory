@@ -1461,8 +1461,8 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   
 # 预览合并处方
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file data/medical_records_ai.jsonl \
-  --output-file data/medical_records_ai.jsonl \
+  --input-file medical/labeled_data/doctor_168_张宗岐/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_168_张宗岐/medical_records_labeled.jsonl \
   --doctor-id 168 \
   --merge-duplicates \
   --dry-run
