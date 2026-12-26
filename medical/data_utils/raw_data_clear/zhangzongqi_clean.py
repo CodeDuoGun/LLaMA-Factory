@@ -53,12 +53,12 @@ def load_prompts(image_path: Path = PROMPT_PATH, merge_path: Path = MERGE_PROMPT
         raise ValueError(f"单图或合并提示词为空: {image_path}, {merge_path}")
     rules = RECORD_RULES_PATH.read_text(encoding="utf-8")
     clinical_rules = rules.split("【主诉清洗规则】", 1)[1].split("【三个诊断清洗规则】", 1)[0]
-    history_rules = rules.split("【过敏史清洗过则】", 1)[1].split("【结构化输出】", 1)[0]
+    history_rules = rules[rules.index("【病史字段归类与跨字段去重规则】") : rules.index("【结构化输出】")]
     merge_prompt = (
         merge_base + "\n\n以下是 record_clear.txt 中主诉、现病史及病史字段的详细规则；"
         "其诊断字段映射和原输出格式不适用于本任务：\n【主诉清洗规则】"
         + clinical_rules
-        + "\n【过敏史清洗过则】"
+        + "\n"
         + history_rules
     )
     return image_prompt, merge_prompt

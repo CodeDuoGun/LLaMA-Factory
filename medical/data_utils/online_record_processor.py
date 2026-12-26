@@ -467,7 +467,6 @@ def _record_history_context(record: Mapping[str, Any]) -> dict[str, str]:
 
 def _fallback_present_history(
     record: dict[str, Any],
-    histories: Mapping[str, str],
     inspection_description: str,
     tongue_face_description: str,
 ) -> str:
@@ -480,16 +479,6 @@ def _fallback_present_history(
     chief = _text(record.get("doc_ass_stu_appeal")) or _text(record.get("patient_appeal"))
     if chief:
         parts.append(f"本次就诊主要问题为{_fallback_history_excerpt(chief, limit=80)}。")
-    for label, field in (
-        ("既往史", "old_medical_history"),
-        ("过敏史", "allergic_history"),
-        ("个人史", "personal_history"),
-        ("特殊时期", "special_history"),
-        ("家族史", "family_history"),
-    ):
-        value = histories.get(field, "")
-        if _has_effective_history_text(value):
-            parts.append(f"{label}：{_fallback_history_excerpt(value, limit=120)}。")
     if inspection_description and inspection_description != "未见有效检查报告信息。":
         parts.append(f"本次检查资料：{_replace_inspection_report_symbols(inspection_description)}")
     if tongue_face_description and tongue_face_description != "未见有效舌面患处信息。":
@@ -1252,20 +1241,28 @@ class MedicalRecordAgents:
         if not _has_effective_history_text(record["ai_new_medical_history"]):
             record["ai_new_medical_history"] = _fallback_present_history(
                 record,
-                histories,
                 inspection_description,
                 tongue_face_description,
             )
         record["ai_complaint_history_consistent"] = values.get("complaint_history_consistent")
         record["ai_complaint_history_issues"] = values.get("consistency_issues") or []
+        # 病史可能错填在其他栏，不能用目标栏是否为空判断迁移结果是否有效。
+        source_fields = {field for field, value in histories.items() if _has_effective_history_text(value)}
+        has_history_source = bool(source_fields) or _has_effective_history_text(_present_history(record))
         for field in CLEANED_HISTORY_FIELDS:
             original = histories[field]
-            if field == "allergic_history" and original in {"无", "无特殊", "否认", "否认过敏"}:
-                record[f"ai_{field}"] = "无药物及食物过敏史"
-            else:
-                record[f"ai_{field}"] = (
-                    "" if original in INVALID_HISTORY_TEXT else _clean_generated_text(values.get(field))
-                )
+            cleaned = _clean_generated_text(values.get(field))
+            if field == "allergic_history":
+                if original in {"无", "无特殊", "否认", "否认过敏"}:
+                    cleaned = "无药物及食物过敏史"
+                elif source_fields.isdisjoint({"allergic_history", "old_medical_history"}):
+                    cleaned = ""
+            elif field == "special_history":
+                if field not in source_fields:
+                    cleaned = ""
+            elif not has_history_source or cleaned == "无":
+                cleaned = ""
+            record[f"ai_{field}"] = cleaned if _has_effective_history_text(cleaned) else ""
         for field in DIAGNOSIS_FIELDS:
             cleaned_diagnosis = _clean_generated_text(values.get(field)) or _clean_generated_text(record.get(field))
             record[f"ai_{field}"] = normalize_ai_diagnosis_to_standard(f"ai_{field}", cleaned_diagnosis)
