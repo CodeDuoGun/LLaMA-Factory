@@ -30,7 +30,6 @@ from sqlalchemy import URL, create_engine, inspect
 
 TABLE = "mlops_external_history_record_snapshot"
 DB = "mlops_history_snapshot"
-SKIPPED_DOCTOR_IDS = {"168", "677"}
 SNAPSHOT_COLUMNS = "order_sn, doctor_id, payload"
 
 
@@ -38,8 +37,6 @@ def drug_changes(payload, order_sn, mapper, *, row_doctor_id=None):
     """返回 MySQL JSON_REPLACE 的路径和值，不重建处方或序列化整份病历。"""
     changes = []
     record_doctor_id = payload.get("doctor_id")
-    if str(record_doctor_id).strip() in SKIPPED_DOCTOR_IDS:
-        return changes
     ps = payload.get("ps")
     if ps is None:
         return changes
@@ -52,8 +49,6 @@ def drug_changes(payload, order_sn, mapper, *, row_doctor_id=None):
              if value is not None and str(value).strip().lower() not in {"", "none", "null"}),
             None,
         )
-        if str(doctor_id).strip() in SKIPPED_DOCTOR_IDS:
-            continue
         process = str(prescription.get("drug_process_name") or "").strip()
         if process not in {"饮片", "颗粒"}:
             continue

@@ -189,6 +189,9 @@ async def run(args: argparse.Namespace) -> int:
     success_count = failure_count = 0
     for start in range(0, len(selected), args.batchsize):
         batch = selected[start : start + args.batchsize]
+        for index, number in enumerate(batch, start=start + 1):
+            sn = order_sn(records[number]) or "未提供"
+            print(f"[{index}/{len(selected)}] 正在处理病历：第 {number} 行，order_sn={sn}", flush=True)
         results = await asyncio.gather(
             *(clean_record(records[number], previous.get(number), stages, HumanMessage) for number in batch),
             return_exceptions=True,
@@ -241,15 +244,15 @@ def main() -> None:
 
 if __name__ == "__main__":
     """
-    PYTHONPATH=. python medical/data_utils/raw_data_clear/piao_clean_withai.py \
+    PYTHONPATH=. python medical/data_utils/raw_data_clear/zhangzongqi_clean_withai.py \
   --input medical/processed_data/doctor_168_张宗岐/medical_records_labeled.jsonl \
   --reclean \
   --batchsize 10 \
   --limit 100
 
-    PYTHONPATH=. python medical/data_utils/raw_data_clear/piao_clean_withai.py \
+    PYTHONPATH=. python medical/data_utils/raw_data_clear/zhangzongqi_clean_withai.py \
   --input medical/processed_data/doctor_168_张宗岐/medical_records_labeled.jsonl\
   --batchsize 10 \
-  --limit 100
+  --limit 200
     """
     main()

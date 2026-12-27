@@ -625,7 +625,7 @@ def _load_drug_name_mapping(path: Path) -> dict[str, str]:
 
 @lru_cache(maxsize=1)
 def _load_h_drug_mapping(path: Path) -> dict[tuple[str, str], str]:
-    """读取 Excel 首张工作表中的手工药名映射，空医生 ID 表示通用映射。"""
+    """只读取 Excel 首张工作表中指定了医生 ID 的人工药名映射。"""
     from openpyxl import load_workbook
 
     workbook = load_workbook(path, read_only=True, data_only=True)
@@ -640,9 +640,9 @@ def _load_h_drug_mapping(path: Path) -> dict[tuple[str, str], str]:
         for number, row in enumerate(rows, 2):
             fields = dict(zip(headers, row, strict=False))
             name, target, doctor_id = (_text(fields.get(column)) for column in columns)
-            if not (name or target or doctor_id):
+            if not doctor_id:
                 continue
-            if not name or not target or (doctor_id and not doctor_id.isdecimal()):
+            if not name or not target or not doctor_id.isdecimal():
                 raise ValueError(f"{path}:{number} 药名映射格式错误")
             if mapping.setdefault((name, doctor_id), target) != target:
                 raise ValueError(f"{path}:{number} 药名 {name} 的替换目标冲突 (doctor_id={doctor_id})")
@@ -653,19 +653,20 @@ def _load_h_drug_mapping(path: Path) -> dict[tuple[str, str], str]:
 
 def map_offline_drug_names(
     prescription: dict[str, Any],
-    doctor_id: int | None,
+    doctor_id: int | str | None,
     *,
     order_sn: str = "",
     mapping_path: Path = DEFAULT_DRUG_MAPPING_PATH,
-    apply_doctor_filter: bool = True,
 ) -> None:
-    """优先匹配主药品表，再查 h 映射，仍未命中时按药名去重记录订单号和医生 ID。"""
+    """饮片、颗粒先匹配当前医生的人工映射，再查主药品表，未命中则记录。"""
 
-    if apply_doctor_filter and doctor_id in (168, 677) and _text(prescription.get("drug_process_name")) != "饮片":
+    if _text(prescription.get("drug_process_name")) not in {"饮片", "颗粒"}:
         return
     drugs = (prescription.get("prescription_items") or {}).get("drugs", prescription.get("drugs", []))
     if not drugs:
         return
+    doctor_key = _text(doctor_id)
+    replacements = _load_h_drug_mapping(H_DRUG_MAPPING_PATH) if doctor_key else {}
     mapping = _load_drug_name_mapping(Path(mapping_path))
     unmatched = []
     for drug in drugs:
@@ -674,10 +675,9 @@ def map_offline_drug_names(
             base = re.split(r"[（(]", name.removesuffix("配方颗粒"), maxsplit=1)[0].strip()
             if base:
                 name = drug["drug_name"] = base
-        standard = mapping.get(name)
-        if standard is None and name:
-            replacements = _load_h_drug_mapping(H_DRUG_MAPPING_PATH)
-            standard = replacements.get((name, _text(doctor_id))) or replacements.get((name, ""))
+        standard = replacements.get((name, doctor_key))
+        if standard is None:
+            standard = mapping.get(name)
         if standard is None:
             if name:
                 unmatched.append(" ".join(name.splitlines()))

@@ -85,10 +85,10 @@ HANDWRITTEN_DOCTOR_NAMES = {"朴炳奎", "张宗岐"}
 HANDWRITTEN_DOCTOR_IDS = {
     str(doctor_id) for doctor_id, name in DOCTORS_MAPPING.items() if name in HANDWRITTEN_DOCTOR_NAMES
 }
-# True：匹配主药品表；False：跳过映射，按医生导出饮片和颗粒的去重药名。
+# True：映射饮片和颗粒药名；False：跳过映射，按医生导出去重药名。
 HANDWRITTEN_DRUG_MAPPING = {
-    677: False,  # 朴炳奎
-    168: False,  # 张宗岐
+    677: True,  # 朴炳奎
+    168: True,  # 张宗岐
 }
 HANDWRITTEN_DRUG_EXPORT_DIR = PROJECT_ROOT / "medical/data"
 WEST_DOCTORS = {"于振宣", "刘兴志", "史大卓", "张文彭", "张雪亮", "李佩文", "李方洁", "杨宇飞", "高秀梅"}
@@ -1023,8 +1023,7 @@ def format_handwritten_prescriptions(
         expand_handwritten_drugs(cleaned, order_sn=order_sn)
         if _text(cleaned.get("drug_process_name")) in {"饮片", "颗粒"}:
             if match_master_drugs:
-                # 已按处方类型筛选，避免映射函数的手写医生默认过滤器跳过颗粒。
-                map_offline_drug_names(cleaned, doctor_id=doctor_id, order_sn=order_sn, apply_doctor_filter=False)
+                map_offline_drug_names(cleaned, doctor_id=doctor_id, order_sn=order_sn)
             elif drug_names is not None:
                 drug_names.update(name for drug in cleaned["drugs"] if (name := _text(drug.get("drug_name"))))
 
@@ -1461,9 +1460,9 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   
 # 预览合并处方
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_168_张宗岐/medical_records_labeled.jsonl \
-  --output-file medical/labeled_data/doctor_168_张宗岐/medical_records_labeled.jsonl \
-  --doctor-id 168 \
+  --input-file medical/labeled_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_677_朴炳奎/medical_records_labeled.jsonl \
+  --doctor-id 677 \
   --merge-duplicates \
   --dry-run
 
