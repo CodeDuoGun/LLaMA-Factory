@@ -270,6 +270,17 @@ DOCTORS_MAPPING = {
     168: "张宗岐"
 }
 
+# 线下药名人工映射使用病历内的 doctor_id，不使用历史目录编号。
+DOCTOR_ORGANIZATIONS = {
+    doctor_id: (organization_id, organization_name)
+    for organization_id, organization_name, doctors in (
+        (1, "总院", (127, 150, 820, 953, 956, 968, 1519)),
+        (2, "西区", (42, 164, 177, 181, 183, 403, 425, 718, 769, 1332)),
+        (3, "南区", (168, 414, 677)),
+    )
+    for doctor_id in doctors
+}
+
 COMPOUND_DRUGS = {
     "炒三仙": ("炒山楂", "炒神曲", "炒麦芽"),
     "焦三仙": ("焦山楂", "焦神曲", "焦麦芽"),

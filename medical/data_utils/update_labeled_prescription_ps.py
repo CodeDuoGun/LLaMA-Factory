@@ -32,7 +32,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import ROUND_FLOOR, Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from io import BytesIO
 
@@ -50,6 +50,11 @@ from medical.data_utils.clear_tool import (clean_doctor_advice,
     map_offline_drug_names
     ) 
 from medical.utils.log import logger
+from medical.data_utils.snapshot_records.prescription_merge import _dose_fields as _dose_fields
+from medical.data_utils.snapshot_records.prescription_merge import _drug_signature, _total_dose_fields
+from medical.data_utils.snapshot_records.west_charges import convert_granules, filter_reversals, load_granule_factors
+from medical.data_utils.snapshot_records.west_charges import is_granule as _is_granule
+from medical.data_utils.snapshot_records.west_charges import prescription_drugs as _prescription_drugs
 from medical.data_utils.prescription_output import assign_prescription_order_ids, flatten_prescription, is_online_inquiry
 from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu
 
@@ -268,17 +273,7 @@ def load_raw_prescriptions(root: Path, target_keys: set[RecordKey]) -> dict[Reco
 
 @lru_cache(maxsize=1)
 def _granule_factors() -> dict[str, Decimal]:
-    import pandas as pd
-
-    path = PROJECT_ROOT / "medical/data/西区颗粒换算_20261223.xlsx"
-    table = pd.read_excel(path, dtype=str, keep_default_na=False)
-    factors = {}
-    for name, value in table[["名称", "当量值"]].itertuples(index=False, name=None):
-        name = _text(name)
-        factor = Decimal(_text(value))
-        if not name or not factor.is_finite() or factor <= 0 or factors.setdefault(name, factor) != factor:
-            raise ValueError(f"{path} 药品名称或当量值异常: {name}={value}")
-    return factors
+    return load_granule_factors(PROJECT_ROOT / "medical/data/西区颗粒换算_20261223.xlsx")
 
 
 @lru_cache(maxsize=1)
@@ -303,10 +298,6 @@ def _granule_source(path: Path):
     return {key: rows for key, rows in herbs[columns].groupby("_mzh", sort=False)}
 
 
-def _is_granule(drug: dict[str, Any]) -> bool:
-    return _text(drug.get("unit_name") or drug.get("unit")) == "颗粒" or "配方颗粒" in _text(drug.get("drug_name"))
-
-
 def convert_granule_doses(
     prescription: dict[str, Any], *, doctor_id: int, order_sn: str, visit_time: str = "", rx_no: Any = None
 ) -> None:
@@ -326,107 +317,12 @@ def convert_granule_doses(
     context = f"order_sn={order_sn}, 处方号={rx_no}"
     if rows.empty:
         raise ValueError(f"{context} 未找到对应西区处方")
-    factors = _granule_factors()
-    names = {_text(d.get("drug_name")) for d in targets}
-    if missing := names - factors.keys():
-        raise ValueError(f"{context} 缺少颗粒当量值: {sorted(missing)}")
-    candidates = []
-    for number, group in rows.groupby("_rx_no"):
-        if rx_no and _text(rx_no) != "0" and _text(rx_no) != number:
-            continue
-        doses = {}
-        for name, amount in group[["项目名称", "单量"]].itertuples(index=False, name=None):
-            name = xiqu.clean_text(name)
-            if name in names:
-                doses.setdefault(name, set()).add(Decimal(xiqu.clean_text(amount)))
-        if names == doses.keys() and doses not in candidates:
-            candidates.append(doses)
-    if len(candidates) > 1:
-        # 同次就诊可能开出多张药名相同的处方，仅用未取整的原量消歧。
-        for drug in targets:
-            original = _text(drug.get("origin_drug_num"))
-            if original:
-                name = _text(drug["drug_name"])
-                candidates = [doses for doses in candidates if Decimal(original) in doses[name]]
-    if len(candidates) != 1:
-        raise ValueError(f"{context} 匹配到 {len(candidates)} 张颗粒处方")
-    amounts = {}
-    for name, values in candidates[0].items():
-        if len(values) != 1:
-            raise ValueError(f"{context} {name} 存在多个单量")
-        amount = next(iter(values))
-        if not amount.is_finite() or amount <= 0:
-            raise ValueError(f"{context} {name} 单量异常: {amount}")
-        amounts[name] = int((amount * factors[name]).to_integral_value(rounding=ROUND_FLOOR))
-    for drug in targets:
-        drug["drug_num"] = amounts[_text(drug["drug_name"])]
-        for field in ("unit", "unit_name"):
-            if _text(drug.get(field)) == "颗粒":
-                drug[field] = "g"
+    convert_granules(targets, rows, _granule_factors(), _text(rx_no), context)
     prescription["drug_process_name"] = "饮片"
     # 原始名称用于查当量，完成换算后才对这些药品做主药名映射。
     map_offline_drug_names(
-        {"drug_process_name": "饮片", "drugs": targets}, doctor_id=doctor_id, order_sn=order_sn
+        {"drug_process_name": "饮片", "drugs": targets}, doctor_id=doctor_id, order_sn=order_sn, enable_online_mapping=True
     )
-
-
-def _drug_signature(prescription: dict, *, include_details: bool = False) -> tuple:
-    """按药名、用量比较整张处方，忽略排列顺序但保留重复药味。"""
-    # 这里只筛选候选整方：10 和 "10.0" 等价；任一药名或用量无法比较，整张不参与分组。
-    # 不把总剂数和处方号放入分组键，才能识别分开开具的同方（如 16 剂和 14 剂）。
-    pairs = []
-    for drug in prescription["drugs"]:
-        name = _text(drug.get("drug_name"))
-        try:
-            number = Decimal(_text(drug.get("drug_num")))
-        except InvalidOperation:
-            return ()
-        if not name or not number.is_finite():
-            return ()
-        if include_details:
-            unit = _text(drug.get("unit") or drug.get("unit_name"))
-            pairs.append((name, number, unit, _text(drug.get("decoction_name"))))
-        else:
-            pairs.append((name, number))
-    return tuple(sorted(pairs))
-
-
-def _dose_fields(ps: dict) -> tuple[int, str, str]:
-    """核对三个剂数字段，生成保留原频次的描述模板。"""
-    dosage = _text(ps.get("dosage"))
-    limit = _text(ps.get("use_limit"))
-    desc = _text(ps.get("usage_desc"))
-    # 同一张处方的三个字段是对同一总剂数的不同描述，不相加。允许缺项，但已填值不能冲突。
-    counts = set()
-    frequencies = set()
-    if dosage:
-        match = re.fullmatch(r"(?:共)?(\d+)\s*剂?", dosage)
-        if not match:
-            raise ValueError("dosage 格式不明确")
-        counts.add(int(match[1]))
-    if limit:
-        # 例如 16_2 表示共 16 剂、每日 2 次，后缀不是剂数的倍数。
-        match = re.fullmatch(r"(\d+)(?:_(\d+))?", limit)
-        if not match:
-            raise ValueError("use_limit 格式不明确")
-        counts.add(int(match[1]))
-        if match[2]:
-            frequencies.add(match[2])
-    if desc:
-        match = re.match(r"^(?:共\s*)?(\d+)\s*剂", desc)
-        if not match:
-            raise ValueError("usage_desc 总剂数不明确")
-        counts.add(int(match[1]))
-        # 只替换开头的剂数，保留后面的频次、服法及标点，供跨处方比较和回填。
-        desc = desc[:match.start(1)] + "{total}" + desc[match.end(1):]
-        frequency = xiqu.build_use_limit(_text(ps["usage_desc"])).partition("_")[2]
-        if "每天一剂" in desc:
-            frequency = "1"
-        if frequency:
-            frequencies.add(frequency)
-    if len(counts) != 1 or 0 in counts or len(frequencies) > 1:
-        raise ValueError("剂数缺失、为零或剂数与频次不一致")
-    return counts.pop(), next(iter(frequencies), ""), desc or "共{total}剂"
 
 
 def _check_instructions(group: list[dict]) -> None:
@@ -459,24 +355,6 @@ def _combined_doses(group: list[dict]) -> dict:
     if len(details) > 1:
         raise ValueError("药品单位或特殊煎法不同")
     return _total_dose_fields(group)
-
-
-def _total_dose_fields(group: list[dict], *, require_same_template: bool = True) -> dict:
-    doses = [_dose_fields(p) for p in group]
-    # 总院允许同一频次的不同书写方式，保留首张说明；其他流程仍要求模板一致。
-    if len({frequency for _, frequency, _ in doses}) > 1 or (
-        require_same_template and len({template for _, _, template in doses}) > 1
-    ):
-        raise ValueError("用药频次或用量说明不同")
-    # 例如 16_2 + 14_2 得到 30_2；用第一张的书写格式回填总剂数，不累计每日次数。
-    total = str(sum(count for count, _, _ in doses))
-    _, frequency, template = doses[0]
-    dosage = _text(group[0].get("dosage"))
-    return {
-        "dosage": re.sub(r"\d+", total, dosage) if dosage else total,
-        "usage_desc": template.replace("{total}", total, 1),
-        "use_limit": f"{total}_{frequency}" if frequency else total,
-    }
 
 
 @lru_cache(maxsize=2)
@@ -726,58 +604,6 @@ def process_duplicate_prescriptions(
     return [ps for i, ps in enumerate(prescriptions) if i not in removed]
 
 
-def _west_item_key(name: Any, amount: Any) -> tuple[str, str]:
-    name = _text(name)
-    if name.endswith("配方颗粒"):
-        name = re.split(r"[（(]", name.removesuffix("配方颗粒"), maxsplit=1)[0].strip()
-    return name, xiqu.normalize_number(amount)
-
-
-def _annotated_item_key(drug: dict) -> tuple[str, str]:
-    amount = drug.get("origin_drug_num")
-    return _west_item_key(drug.get("drug_name"), drug.get("drug_num") if amount in (None, "") else amount)
-
-
-def _source_item_key(row: dict) -> tuple[str, str]:
-    column = "数量" if row["_category"] in xiqu.COUNT_BASED_CATEGORIES else "单量"
-    return _west_item_key(row["项目名称"], row[column])
-
-
-def _reversal_indices(drugs: list[dict], rows: list[dict]) -> set[int]:
-    """按有效份数扣减，避免重复运行时再次扣减已核销或重新开具的明细。"""
-    if all(row["_reversed"] for row in rows):
-        return set(range(len(drugs)))
-    counted = rows[0]["_category"] in xiqu.COUNT_BASED_CATEGORIES
-    source = defaultdict(list)
-    for row in rows:
-        unit = xiqu.clean_text(row["单位"]) if counted else ""
-        source[(*_source_item_key(row), unit)].append(row["_reversed"])
-    labels = defaultdict(list)
-    for i, drug in enumerate(drugs):
-        unit = _text(drug.get("unit") or drug.get("unit_name")) if counted else ""
-        labels[(*_annotated_item_key(drug), unit)].append(i)
-
-    removed = set()
-    for key, flags in source.items():
-        if not any(flags):
-            continue
-        indices = labels.get(key, [])
-        # 饮片可能已经换算成克；只有同名药在原表和标注均只有一种用量时才能按药名回退。
-        if not counted and not indices and sum(k[0] == key[0] for k in source) == 1:
-            matches = [values for k, values in labels.items() if k[0] == key[0]]
-            if len(matches) == 1:
-                indices = matches[0]
-        active = len(flags) - sum(flags)
-        if active < len(indices) <= len(flags):
-            removed.update(indices[:len(indices) - active])
-    return removed
-
-
-def _prescription_drugs(prescription: dict) -> list[dict]:
-    items = prescription.get("prescription_items") or {}
-    return items.get("drugs", prescription.get("drugs", items.get("drugList", [])))
-
-
 def _format_ps_preview(ps: list[dict]) -> str:
     """逐张显示剂数、用法和煎法，药名和数量按原顺序拼接，保留重复药品。"""
     lines = []
@@ -833,66 +659,7 @@ def _filter_west_reversals(
     frame = xiqu.select_prescriptions_for_record(
         {"_mzh": order, "_visit_date": xiqu.visit_date(visit_time)}, source
     )
-    if frame.empty or not frame["_reversed"].any():
-        return ps
-
-    groups = {
-        key: rows.to_dict("records")
-        for key, rows in frame.groupby(["_rx_no", "_drug_process_name"], sort=False)
-    }
-    reserved = {_text(p.get("prescription_order_id")) for p in ps}
-    result = []
-    changed = False
-    for p in ps:
-        items = p.get("prescription_items") or {}
-        drugs = _prescription_drugs(p)
-        rx = _text(p.get("prescription_order_id"))
-        kind = _text(p.get("drug_process_name"))
-        compatible = {kind}
-        if kind in {"饮片", "颗粒", "膏方", "粉剂"}:
-            compatible.update(("饮片", "颗粒"))
-        if kind == "保健品":
-            compatible.update(("中成药", "西药"))
-        key = (rx, kind)
-        if key not in groups:
-            matches = [k for k in groups if k[0] == rx and k[1] in compatible]
-            if len(matches) == 1:
-                key = matches[0]
-        if key not in groups and (not rx or (rx.isdecimal() and int(rx) < len(ps))):
-            # 旧标注可能只有本地编号。相同重开处方先对应有效的一张，再对应被冲销的一张。
-            signature = Counter(map(_annotated_item_key, drugs))
-            matches = []
-            for candidate, lines in groups.items():
-                if candidate[0] in reserved or candidate[1] not in compatible:
-                    continue
-                amounts = Counter(map(_source_item_key, lines))
-                if signature == amounts:
-                    matches.append(candidate)
-            if matches:
-                key = min(matches, key=lambda k: sum(row["_reversed"] for row in groups[k]))
-        rows = groups.pop(key, None)
-        if not rows or not any(row["_reversed"] for row in rows):
-            result.append(p)
-            continue
-        removed = _reversal_indices(drugs, rows)
-        if not removed:
-            result.append(p)
-            continue
-        changed = True
-        kept = [drug for i, drug in enumerate(drugs) if i not in removed]
-        if kept:
-            if "drugs" in items or "drugs" not in p:
-                field = "drugs" if "drugs" in items else "drugList"
-                p = {**p, "prescription_items": {**items, field: kept}}
-            else:
-                p = {**p, "drugs": kept}
-            result.append(p)
-        if stats is not None:
-            stats["红冲明细"] += len(removed)
-            stats["整张红冲"] += int(not kept)
-    if changed and stats is not None:
-        stats["红冲病历"] += 1
-    return result
+    return filter_reversals(ps, frame, stats)
 
 
 def format_labeled_prescriptions(
@@ -932,6 +699,7 @@ def format_labeled_prescriptions(
             prescription["drug_process_name"] = process
     if stats is not None:
         _count_conversions(ps, result, stats)
+    # 处理西区处方重复数据和总院处方重复数据
     if _text(doctor_id) in ZONGYUAN_MERGE_IDS or _text(doctor_name) in ZONGYUAN_MERGE_DOCTORS:
         final_ps = process_zongyuan_duplicate_prescriptions(
             result, order_sn=order_sn, merge=merge_duplicates, stats=stats
@@ -1023,7 +791,7 @@ def format_handwritten_prescriptions(
         expand_handwritten_drugs(cleaned, order_sn=order_sn)
         if _text(cleaned.get("drug_process_name")) in {"饮片", "颗粒"}:
             if match_master_drugs:
-                map_offline_drug_names(cleaned, doctor_id=doctor_id, order_sn=order_sn)
+                map_offline_drug_names(cleaned, doctor_id=doctor_id, order_sn=order_sn,enable_online_mapping=True)
             elif drug_names is not None:
                 drug_names.update(name for drug in cleaned["drugs"] if (name := _text(drug.get("drug_name"))))
 
@@ -1453,9 +1221,10 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   --yes
 
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
-  --input-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
-  --output-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl\
-  --doctor-id 181 \
+  --input-file medical/labeled_data/doctor_168_张宗岐/medical_records_labeled.jsonl \
+  --output-file medical/labeled_data/doctor_168_张宗岐/medical_records_labeled.jsonl\
+  --doctor-id 168 \
+  --yes
   --dry-run
   
 # 预览合并处方

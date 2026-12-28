@@ -69,7 +69,8 @@ def test_handwritten_export_without_mapping(tmp_path, monkeypatch, dry_run):
 def test_handwritten_master_mapping_per_doctor(tmp_path, monkeypatch):
     calls = []
 
-    def mapper(ps, *, doctor_id, order_sn):
+    def mapper(ps, *, doctor_id, order_sn, enable_online_mapping):
+        assert enable_online_mapping
         calls.append((doctor_id, ps["drug_process_name"]))
         ps["drugs"][0]["drug_name"] = "映射后"
 

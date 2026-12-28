@@ -15,7 +15,7 @@ import tempfile
 import shutil
 from PIL import Image
 import subprocess
-from medical.constants import COMPOUND_DRUGS
+from medical.constants import COMPOUND_DRUGS, DOCTOR_ORGANIZATIONS
 from medical.data_utils.prescription_output import flatten_prescription
 import cv2
 import numpy as np
@@ -26,7 +26,6 @@ import copy
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DRUG_MAPPING_PATH = PROJECT_ROOT / "medical/data/主药品_20261214.xlsx"
-H_DRUG_MAPPING_PATH = Path(__file__).with_name("offline_drug_name_mapping_h.xlsx")
 UNMATCHED_DRUG_NAMES_PATH = PROJECT_ROOT / "medical/data/unmatched_drug_names.txt"
 _UNMATCHED_NAMES_LOCK = Lock()
 HEALTH_PRODUCT_DRUGS = frozenset({"参一胶囊", "益肺清化膏", "芪珍胶囊", "灵芝孢子粉"})
@@ -623,32 +622,62 @@ def _load_drug_name_mapping(path: Path) -> dict[str, str]:
     return aliases
 
 
-@lru_cache(maxsize=1)
-def _load_h_drug_mapping(path: Path) -> dict[tuple[str, str], str]:
-    """只读取 Excel 首张工作表中指定了医生 ID 的人工药名映射。"""
-    from openpyxl import load_workbook
+@lru_cache(maxsize=4)
+def _drug_replacement_table(engine):
+    """只缓存表结构，不缓存医生随时可能修改的药名映射."""
+    from sqlalchemy import MetaData, Table
 
-    workbook = load_workbook(path, read_only=True, data_only=True)
-    mapping: dict[tuple[str, str], str] = {}
-    try:
-        rows = workbook.worksheets[0].iter_rows(values_only=True)
-        headers = [_text(value) for value in next(rows, ())]
-        columns = ("原药名", "替换药名", "doctor_id")
-        for column in columns:
-            if headers.count(column) != 1:
-                raise ValueError(f"药名映射表 {path} 缺少或重复列: {column}")
-        for number, row in enumerate(rows, 2):
-            fields = dict(zip(headers, row, strict=False))
-            name, target, doctor_id = (_text(fields.get(column)) for column in columns)
-            if not doctor_id:
-                continue
-            if not name or not target or not doctor_id.isdecimal():
-                raise ValueError(f"{path}:{number} 药名映射格式错误")
-            if mapping.setdefault((name, doctor_id), target) != target:
-                raise ValueError(f"{path}:{number} 药名 {name} 的替换目标冲突 (doctor_id={doctor_id})")
-    finally:
-        workbook.close()
-    return mapping
+    return Table("mlops_drug_replace_name", MetaData(), autoload_with=engine)
+
+
+def _doctor_drug_replacements(doctor_id: int, names: set[str]) -> dict[str, str]:
+    """按医生和原药名查人工替换值，不在匹配阶段登记药名。"""
+    from sqlalchemy import select
+
+    from medical.data_utils.db_manager import db_manager
+
+    table = _drug_replacement_table(db_manager.engine)
+    columns = table.c
+    lookup = select(columns.drug_name, columns.replace_name).where(columns.doctor_id == doctor_id)
+    replacements = {}
+    with db_manager.connection() as conn:
+        for name, target in conn.execute(lookup.where(columns.drug_name.in_(names))):
+            name, target = _text(name), _text(target)
+            if target and replacements.setdefault(name, target) != target:
+                raise ValueError(f"药名 {name} 的替换目标冲突 (doctor_id={doctor_id})")
+    return replacements
+
+
+def _register_unmatched_drugs(doctor_id: int, names: set[str]) -> None:
+    """仅登记最终未命中且人工表中尚不存在的药名。"""
+    from sqlalchemy import select
+
+    from medical.data_utils.db_manager import db_manager
+
+    organization_id, organization_name = DOCTOR_ORGANIZATIONS[doctor_id]
+    table = _drug_replacement_table(db_manager.engine)
+    columns = table.c
+    with db_manager.connection(transactional=True) as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        lookup = select(columns.drug_name).where(columns.doctor_id == doctor_id, columns.drug_name.in_(names))
+        pending = names.difference(conn.execute(lookup).scalars())
+        if pending:
+            defaults = {
+                "doctor_id": doctor_id,
+                "organization_id": organization_id,
+                "organization_name": organization_name,
+                "replace_name": "",
+                "created_by": "AI",
+                "updated_by": "AI",
+            }
+            statement = table.insert()
+            if conn.dialect.name in {"mysql", "mariadb"}:
+                from sqlalchemy.dialects.mysql import insert
+
+                # 机构、医生、药名的唯一索引兜底并发插入，保留已存在的人工替换值。
+                statement = insert(table).on_duplicate_key_update(drug_name=columns.drug_name)
+            conn.execute(statement, [dict(defaults, drug_name=name) for name in sorted(pending)])
 
 
 def map_offline_drug_names(
@@ -657,43 +686,69 @@ def map_offline_drug_names(
     *,
     order_sn: str = "",
     mapping_path: Path = DEFAULT_DRUG_MAPPING_PATH,
+    enable_online_mapping: bool = False,
+    save_to_db: bool = False,
 ) -> None:
-    """饮片、颗粒先匹配当前医生的人工映射，再查主药品表，未命中则记录。"""
+    """先按医生查人工替换，再按需用替换后或原药名匹配主药品 Excel。
 
-    if _text(prescription.get("drug_process_name")) not in {"饮片", "颗粒"}:
+    未匹配药名默认只登记到本地清单，save_to_db=True 时只登记到人工映射表。
+    """
+    if _text(prescription.get("drug_process_name")) not in {"饮片", "颗粒", "粉剂", "膏方"}:
         return
-    drugs = (prescription.get("prescription_items") or {}).get("drugs", prescription.get("drugs", []))
+    items = prescription.get("prescription_items") or {}
+    if isinstance(items, dict):
+        drugs = items.get("drugs", items.get("drugList", prescription.get("drugs", [])))
+    else:
+        drugs = items
     if not drugs:
         return
-    doctor_key = _text(doctor_id)
-    replacements = _load_h_drug_mapping(H_DRUG_MAPPING_PATH) if doctor_key else {}
-    mapping = _load_drug_name_mapping(Path(mapping_path))
-    unmatched = []
+    grouped = {}
     for drug in drugs:
         name = _text(drug.get("drug_name"))
         if name.endswith("配方颗粒"):
             base = re.split(r"[（(]", name.removesuffix("配方颗粒"), maxsplit=1)[0].strip()
             if base:
                 name = drug["drug_name"] = base
-        standard = replacements.get((name, doctor_key))
-        if standard is None:
-            standard = mapping.get(name)
-        if standard is None:
-            if name:
-                unmatched.append(" ".join(name.splitlines()))
-        elif standard != name:
-            drug["drug_name"] = standard
-    if unmatched:
+        if name:
+            grouped.setdefault(name, []).append(drug)
+
+    doctor_key = _text(doctor_id)
+    doctor = int(doctor_key) if doctor_key.isdecimal() else None
+    manual = doctor in DOCTOR_ORGANIZATIONS
+    replacements = _doctor_drug_replacements(doctor, set(grouped)) if manual and grouped else {}
+    master = _load_drug_name_mapping(Path(mapping_path)) if enable_online_mapping else None
+
+    unmatched = []
+    for name, entries in grouped.items():
+        standard = replacements.get(name, name)
+        if master is not None:
+            if standard in master:
+                standard = master[standard]
+            else:
+                unmatched.append(standard)
+        elif manual and name not in replacements:
+            unmatched.append(name)
+        if standard != name:
+            for drug in entries:
+                drug["drug_name"] = standard
+    if save_to_db and manual and unmatched:
+        _register_unmatched_drugs(doctor, set(unmatched))
+    elif not save_to_db and unmatched:
+        unmatched = [" ".join(name.splitlines()) for name in unmatched]
         path = UNMATCHED_DRUG_NAMES_PATH
         path.parent.mkdir(parents=True, exist_ok=True)
         with _UNMATCHED_NAMES_LOCK, path.open("a+", encoding="utf-8") as file:
             file.seek(0)
             content = file.read()
-            # 旧记录只有药名和可选订单号，新记录末尾带有医生 ID。
-            known = {line.rsplit(" doctor_id=", 1)[0].strip().rsplit(" ", 1)[0] for line in content.splitlines()}
+            # 同名药在不同医生处可能有不同替换规则，按医生分别去重。
+            known = set()
+            for line in content.splitlines():
+                entry, _, recorded_doctor = line.rpartition(" doctor_id=")
+                if recorded_doctor == (doctor_key or "-"):
+                    known.add(entry.rsplit(" ", 1)[0])
             new_names = [name for name in dict.fromkeys(unmatched) if name not in known]
             if new_names:
-                logger.info(f"未匹配主药品{new_names}, doctor_id={doctor_id}")
+                logger.info(f"未匹配药品{new_names}, doctor_id={doctor_id}")
                 if content and not content.endswith("\n"):
                     file.write("\n")
                 sn = _text(order_sn) or _text(prescription.get("order_sn")) or "-"

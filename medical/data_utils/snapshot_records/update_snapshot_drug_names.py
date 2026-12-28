@@ -22,6 +22,7 @@ import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from functools import partial
 from getpass import getpass
 from itertools import islice
 from pathlib import Path
@@ -31,12 +32,15 @@ from sqlalchemy import URL, create_engine, inspect
 TABLE = "mlops_external_history_record_snapshot"
 DB = "mlops_history_snapshot"
 SNAPSHOT_COLUMNS = "order_sn, doctor_id, payload"
+SKIPPED_DOCTOR_IDS = {"677", "168"}  # 朴炳奎、张宗岐
 
 
 def drug_changes(payload, order_sn, mapper, *, row_doctor_id=None):
     """返回 MySQL JSON_REPLACE 的路径和值，不重建处方或序列化整份病历。"""
     changes = []
     record_doctor_id = payload.get("doctor_id")
+    if any(str(value).strip() in SKIPPED_DOCTOR_IDS for value in (record_doctor_id, row_doctor_id)):
+        return changes
     ps = payload.get("ps")
     if ps is None:
         return changes
@@ -49,6 +53,8 @@ def drug_changes(payload, order_sn, mapper, *, row_doctor_id=None):
              if value is not None and str(value).strip().lower() not in {"", "none", "null"}),
             None,
         )
+        if str(doctor_id).strip() in SKIPPED_DOCTOR_IDS:
+            continue
         process = str(prescription.get("drug_process_name") or "").strip()
         if process not in {"饮片", "颗粒"}:
             continue
@@ -124,6 +130,8 @@ def process(engine, where, params, row, apply, mapper):
         with engine.connect() as conn:
             row = conn.exec_driver_sql(f"SELECT {SNAPSHOT_COLUMNS} FROM {TABLE} WHERE {where}", params).one()
     order_sn, row_doctor_id, raw = row
+    if str(row_doctor_id).strip() in SKIPPED_DOCTOR_IDS:
+        return "skipped"
     if raw is None:
         return "unchanged"
     changes = drug_changes(json.loads(raw), order_sn, mapper, row_doctor_id=row_doctor_id)
@@ -187,7 +195,7 @@ def main():
     if min(args.batch_size, args.workers) < 1 or (args.limit is not None and args.limit < 1):
         parser.error("批大小、线程数和扫描上限必须为正整数")
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from medical.data_utils.clear_tool import (
         DEFAULT_DRUG_MAPPING_PATH,
         _load_drug_name_mapping,
@@ -196,6 +204,15 @@ def main():
 
     if not _load_drug_name_mapping(DEFAULT_DRUG_MAPPING_PATH):
         raise RuntimeError("药名映射表为空")
+    engine = snapshot_engine(args.workers)
+    try:
+        return run(engine, args, partial(map_offline_drug_names, save_to_db=args.apply))
+    finally:
+        engine.dispose()
+
+
+def snapshot_engine(workers):
+    """为历史快照维护脚本创建连接池，不在日志中显示病历参数."""
     url = URL.create(
         "mysql+pymysql",
         username=DB,
@@ -205,18 +222,14 @@ def main():
         database=DB,
         query={"charset": "utf8mb4"},
     )
-    engine = create_engine(
+    return create_engine(
         url,
-        pool_size=args.workers,
+        pool_size=workers,
         max_overflow=0,
         pool_pre_ping=True,
         hide_parameters=True,
         connect_args={"connect_timeout": 10, "read_timeout": 60, "write_timeout": 60},
     )
-    try:
-        return run(engine, args, map_offline_drug_names)
-    finally:
-        engine.dispose()
 
 
 if __name__ == "__main__":
