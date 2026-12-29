@@ -231,10 +231,7 @@ def build_record(
         elif field == "patient_name":
             record[field] = clinical_text(item.get(field)) or patient_name
         elif field == "patient_age":
-            age = item.get(field)
-            text = str(age) if type(age) in (int, float) else clinical_text(age)
-            match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:岁|y)?", unicodedata.normalize("NFKC", text), re.I)
-            record[field] = match[1] if match else text
+            record[field] = VisitItem.normalize_patient_age(item.get(field))
         else:
             record[field] = clinical_text(item.get(field))
     record["doc_ass_stu_appeal"] = record["patient_appeal"]

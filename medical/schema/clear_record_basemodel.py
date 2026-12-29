@@ -1,3 +1,5 @@
+import re
+import unicodedata
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
@@ -51,7 +53,7 @@ class VisitItem(BaseModel):
     patient_sex: str = ""
     is_first: str = Field(default="", description="仅填写初诊或复诊；无法判断时留空")
     see_doc_time: str = ""
-    patient_age: str = ""
+    patient_age: str = Field(default="", description="只填写整数周岁，小数向下取整，无法判断时留空")
     patient_appeal: str = ""
     new_medical_history: str = ""
     old_medical_history: str = ""
@@ -67,6 +69,16 @@ class VisitItem(BaseModel):
     diagnosis_disease: str = ""
     diagnosis_sickness: str = ""
     ps: list[PrescriptionItem] = Field(default_factory=list)
+
+    @field_validator("patient_age", mode="before")
+    @classmethod
+    def normalize_patient_age(cls, value: Any) -> str:
+        """只取非负年龄的整数部分，避免浮点转换造成进位."""
+        text = unicodedata.normalize("NFKC", str(value)).strip()
+        match = re.fullmatch(r"([0-9]+)(?:\.[0-9]+)?\s*(?:周?岁|y)?", text, re.I)
+        if not match:
+            return ""
+        return match[1].lstrip("0") or "0"
 
 
 class MergedVisits(BaseModel):
