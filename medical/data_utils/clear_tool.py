@@ -622,26 +622,20 @@ def _load_drug_name_mapping(path: Path) -> dict[str, str]:
     return aliases
 
 
-@lru_cache(maxsize=4)
-def _drug_replacement_table(engine):
-    """只缓存表结构，不缓存医生随时可能修改的药名映射."""
-    from sqlalchemy import MetaData, Table
-
-    return Table("mlops_drug_replace_name", MetaData(), autoload_with=engine)
-
-
 def _doctor_drug_replacements(doctor_id: int, names: set[str]) -> dict[str, str]:
     """按医生和原药名查人工替换值，不在匹配阶段登记药名。"""
     from sqlalchemy import select
+    from sqlalchemy.orm import Session
 
     from medical.data_utils.db_manager import db_manager
+    from medical.data_utils.drug_replacement import DrugReplacement
 
-    table = _drug_replacement_table(db_manager.engine)
-    columns = table.c
-    lookup = select(columns.drug_name, columns.replace_name).where(columns.doctor_id == doctor_id)
+    lookup = select(DrugReplacement.drug_name, DrugReplacement.replace_name).where(
+        DrugReplacement.doctor_id == doctor_id, DrugReplacement.drug_name.in_(names)
+    )
     replacements = {}
-    with db_manager.connection() as conn:
-        for name, target in conn.execute(lookup.where(columns.drug_name.in_(names))):
+    with Session(db_manager.engine) as session:
+        for name, target in session.execute(lookup):
             name, target = _text(name), _text(target)
             if target and replacements.setdefault(name, target) != target:
                 raise ValueError(f"药名 {name} 的替换目标冲突 (doctor_id={doctor_id})")
@@ -650,34 +644,19 @@ def _doctor_drug_replacements(doctor_id: int, names: set[str]) -> dict[str, str]
 
 def _register_unmatched_drugs(doctor_id: int, names: set[str]) -> None:
     """仅登记最终未命中且人工表中尚不存在的药名。"""
-    from sqlalchemy import select
-
     from medical.data_utils.db_manager import db_manager
+    from medical.data_utils.drug_replacement import register_missing
 
     organization_id, organization_name = DOCTOR_ORGANIZATIONS[doctor_id]
-    table = _drug_replacement_table(db_manager.engine)
-    columns = table.c
-    with db_manager.connection(transactional=True) as conn:
-        if conn.dialect.name == "sqlite":
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-        lookup = select(columns.drug_name).where(columns.doctor_id == doctor_id, columns.drug_name.in_(names))
-        pending = names.difference(conn.execute(lookup).scalars())
-        if pending:
-            defaults = {
-                "doctor_id": doctor_id,
-                "organization_id": organization_id,
-                "organization_name": organization_name,
-                "replace_name": "",
-                "created_by": "AI",
-                "updated_by": "AI",
-            }
-            statement = table.insert()
-            if conn.dialect.name in {"mysql", "mariadb"}:
-                from sqlalchemy.dialects.mysql import insert
-
-                # 机构、医生、药名的唯一索引兜底并发插入，保留已存在的人工替换值。
-                statement = insert(table).on_duplicate_key_update(drug_name=columns.drug_name)
-            conn.execute(statement, [dict(defaults, drug_name=name) for name in sorted(pending)])
+    defaults = {
+        "doctor_id": doctor_id,
+        "organization_id": organization_id,
+        "organization_name": organization_name,
+        "replace_name": "",
+        "created_by": "AI",
+        "updated_by": "AI",
+    }
+    register_missing(db_manager.engine, names, defaults)
 
 
 def map_offline_drug_names(

@@ -35,6 +35,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from medical.constants import DOCTORS_MAPPING  # noqa: E402
 from medical.data_utils.prescription_output import assign_prescription_order_ids, flatten_prescription  # noqa: E402
 from medical.data_utils.raw_data_clear.clear_xiqu_records import datetime_text, herbal_dose_grams, normalize_number
+from medical.data_utils.zongyuan_history import history_with_exams  # noqa: E402
 
 
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "medical/processed_data"
@@ -511,7 +512,7 @@ def extract_section(text: str, aliases: tuple[str, ...]) -> str:
 
     # 匹配下一个字段标签，支持有无冒号
     stop_match = re.search(
-        rf"(?m)^[ \t]*(?:{stop_pattern})[ \t]*[：:]?(?=\s|$)",
+        rf"(?m)^[ \t]*(?:{stop_pattern})(?=[：:\s]|$)",
         text[start:],
     )
 
@@ -525,7 +526,7 @@ def extract_section(text: str, aliases: tuple[str, ...]) -> str:
 
 def regex_extract_clinical_fields(record: pd.Series) -> dict[str, str]:
     """不用 LLM 时，从正文中按常见病历标签抽取字段。"""
-    text = clean_cell(record.get("正文"))
+    text = clean_body_text(record.get("正文"))
     extracted = {}
     for field in CLINICAL_FIELDS:
         structured_value = clean_cell(record.get(field))
@@ -570,14 +571,14 @@ def build_output_record(
         patient_age=clean_cell(record.get("挂号年龄")),
         patient_appeal=clinical_fields.get("患者主诉", "无"),
         doc_ass_stu_appeal="",
-        new_medical_history=clinical_fields.get("现病史", "无"),
+        new_medical_history=history_with_exams(clinical_fields.get("现病史", ""), physical_exam, auxiliary_exam),
         old_medical_history=clinical_fields.get("既往史", "无"),
         allergic_history=clinical_fields.get("过敏史", "无"),
         family_history=clinical_fields.get("家族史", "无"),
         personal_history=clinical_fields.get("个人史", "无"),
         birth_detail=clinical_fields.get("婚育史", "无"),
-        admin_report_describe=auxiliary_exam,
-        admin_face_describe=physical_exam,
+        admin_report_describe=clean_cell(record.get("辅助检查")),
+        admin_face_describe=clean_cell(record.get("体格检查")),
         inspection_report_img=[],
         tongue_face_img=[],
         admin_report_img=[],
@@ -587,7 +588,6 @@ def build_output_record(
         diagnosis_disease=clean_cell(record.get("中医主诊断")),
         internal_prescriptions=prescriptions,
     )
-
     return output
 
 
@@ -807,10 +807,12 @@ def phase2_extract_raw_fields(record: pd.Series) -> dict[str, str]:
                 (clean_cell(record.get(alias)) for alias in aliases if clean_cell(record.get(alias))),
                 "",
             )
-    result["admin_face_describe"] = phase2_extract_section(body, ("体格检查",)) or clean_cell(record.get("体格检查"))
-    result["admin_report_describe"] = phase2_extract_section(body, ("辅助检查",)) or clean_cell(
-        record.get("辅助检查")
-    )
+    result["admin_face_describe"] = clean_cell(record.get("体格检查"))
+    result["admin_report_describe"] = clean_cell(record.get("辅助检查"))
+    # 现病史优先使用正文中的检查段落，独立字段仍只取原表对应列。
+    physical_exam = phase2_extract_section(body, ("体格检查",)) or result["admin_face_describe"]
+    auxiliary_exam = phase2_extract_section(body, ("辅助检查",)) or result["admin_report_describe"]
+    result["new_medical_history"] = history_with_exams(result["new_medical_history"], physical_exam, auxiliary_exam)
 
     return result
 

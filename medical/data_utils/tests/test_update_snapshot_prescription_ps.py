@@ -17,8 +17,12 @@ from unittest.mock import MagicMock
 
 import pytest
 from openpyxl import Workbook
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
 
+from medical.data_utils.drug_replacement import DrugReplacement as Drug
 from medical.data_utils.snapshot_records import update_snapshot_prescription_ps as script
+from medical.data_utils.tests.snapshot_db import read_snapshots, snapshot_engine
 
 
 def write_records(path, *records):
@@ -40,27 +44,6 @@ def record(sn, patient=1, doctor=820):
     }
 
 
-def snapshot_engine(*payloads):
-    engine = MagicMock()
-    query = engine.connect.return_value.__enter__.return_value.exec_driver_sql
-    query.return_value.all.return_value = [(r["order_sn"], r["doctor_id"], None, json.dumps(r)) for r in payloads]
-
-    def update(sql, params):
-        data, doctor, patient, order, original, *guard = params
-        rows = query.return_value.all.return_value
-        for i, (sn, doctor_id, patient_id, raw, *method) in enumerate(rows):
-            payload = json.loads(raw)
-            key = (str(doctor_id), str(patient_id or payload.get("patient_id")), str(sn))
-            if key == (doctor, patient, order) and original == raw and (not guard or guard == method):
-                payload["ps"] = json.loads(data)
-                rows[i] = (sn, doctor_id, patient_id, json.dumps(payload), *method)
-                return MagicMock(rowcount=1)
-        return MagicMock(rowcount=0)
-
-    engine.begin.return_value.__enter__.return_value.exec_driver_sql.side_effect = update
-    return engine
-
-
 @pytest.fixture
 def mapping_db(tmp_path, monkeypatch):
     from medical.data_utils import clear_tool, db_manager
@@ -68,12 +51,11 @@ def mapping_db(tmp_path, monkeypatch):
     monkeypatch.setattr(clear_tool, "UNMATCHED_DRUG_NAMES_PATH", tmp_path / "unmatched.txt")
     manager = db_manager.DBManager(f"sqlite:///{tmp_path / 'mapping.sqlite'}")
     monkeypatch.setattr(db_manager, "db_manager", manager)
-    with manager.engine.begin() as conn:
-        conn.exec_driver_sql(
-            "CREATE TABLE mlops_drug_replace_name (doctor_id INTEGER, drug_name TEXT, replace_name TEXT NOT NULL, "
-            "organization_id INTEGER, organization_name TEXT, created_by TEXT, updated_by TEXT)"
+    Drug.__table__.create(manager.engine)
+    with Session(manager.engine) as session, session.begin():
+        session.add(
+            Drug(doctor_id=820, drug_name="云苓", replace_name="茯苓", organization_id=1, organization_name="总院")
         )
-        conn.exec_driver_sql("INSERT INTO mlops_drug_replace_name VALUES (820, '云苓', '茯苓', 1, '总院', '', '')")
     yield manager
     manager.close()
 
@@ -83,7 +65,6 @@ def sources(tmp_path, monkeypatch, mapping_db):
     labels = tmp_path / "labeled/doctor_820_刘根尚/medical_records_labeled.jsonl"
     inputs = tmp_path / "processed/doctor_678_刘根尚/medical_records_ai.jsonl"
     write_records(labels, record("labeled"))
-    monkeypatch.setattr(script, "snapshot_columns", lambda engine: set())
     load_charges = script.load_charges
 
     def prepare(key, source, changes, *, local_only=False):
@@ -152,7 +133,7 @@ def test_map_names_before_merging_and_save_to_db_only_on_apply(sources, mapping_
     unmatched = args().data_dir / "unmatched.txt"
     assert unmatched.read_text(encoding="utf-8") == "茯苓 merge doctor_id=820\n"
     with mapping_db.connection() as conn:
-        assert conn.exec_driver_sql("SELECT count(*) FROM mlops_drug_replace_name").scalar_one() == 1
+        assert conn.scalar(select(func.count()).select_from(Drug)) == 1
 
     assert script.run(args("--apply"), engine)["updated"] == 1
     output = capsys.readouterr().out
@@ -168,9 +149,7 @@ def test_map_names_before_merging_and_save_to_db_only_on_apply(sources, mapping_
     assert script.run(args("--apply"), engine)["unchanged"] == 1
     assert "可合并 0 组，本次合并 0 组，减少 0 张处方" in capsys.readouterr().out
     with mapping_db.connection() as conn:
-        assert conn.exec_driver_sql(
-            "SELECT doctor_id, drug_name FROM mlops_drug_replace_name WHERE replace_name = ''"
-        ).all() == [(820, "茯苓")]
+        assert conn.execute(select(Drug.doctor_id, Drug.drug_name).filter_by(replace_name="")).all() == [(820, "茯苓")]
 
 
 def test_single_prescription_online_mapping_is_optional(sources, monkeypatch, capsys):
@@ -280,7 +259,7 @@ def test_apply_is_atomic_and_updates_only_ps_of_matching_patient(sources):
     preview = script.run(args("--workers", "2"), engine)
     assert preview["labeled"] == preview["would_update"] == 1
     assert inputs.read_bytes() == before
-    engine.begin.assert_not_called()
+    assert not engine.updates
 
     # A reader with the original file open must still see the entire previous version.
     with inputs.open("rb") as previous:
@@ -294,19 +273,8 @@ def test_apply_is_atomic_and_updates_only_ps_of_matching_patient(sources):
     assert read_records(inputs) == [labeled, {**local, "ps": updated_ps}]
     assert read_records(labels) == [labeled]
     assert script.run(args("--apply"), engine)["unchanged"] == 1
-    engine.begin.assert_called_once()
-    sql, params = engine.begin.return_value.__enter__.return_value.exec_driver_sql.call_args.args
-    assert "JSON_REPLACE(payload, '$.ps', JSON_EXTRACT(%s, '$'))" in sql
-    assert "JSON_EXTRACT(payload, '$.patient_id')" in sql
-    assert "BINARY payload = BINARY %s" in sql
-    assert json.loads(params[0]) == updated_ps
-    assert params[1:] == ("820", "2", "same", json.dumps(source))
-    query = engine.connect.return_value.__enter__.return_value.exec_driver_sql
-    assert [json.loads(row[3]) for row in query.return_value.all.return_value] == [
-        labeled,
-        {**source, "ps": updated_ps},
-    ]
-    assert all(call.args[0].lstrip().upper().startswith("SELECT") for call in query.call_args_list)
+    assert len(engine.updates) == 1
+    assert read_snapshots(engine) == [labeled, {**source, "ps": updated_ps}]
 
 
 @pytest.mark.parametrize("already_clean", ["local", "snapshot"])
@@ -317,7 +285,7 @@ def test_only_stale_destination_is_updated(sources, already_clean):
     write_records(inputs, clean if already_clean == "local" else raw)
     engine = snapshot_engine(clean if already_clean == "snapshot" else raw)
     assert script.run(args(), engine)["would_update"] == 1
-    engine.begin.assert_not_called()
+    assert not engine.updates
     before = inputs.stat().st_ino
     counts = script.run(args("--apply"), engine)
     assert counts["updated"] == 1
@@ -329,18 +297,28 @@ def test_only_stale_destination_is_updated(sources, already_clean):
 
 
 @pytest.mark.parametrize("affected", [0, 2])
-def test_snapshot_conflict_rolls_back_and_does_not_write_local(sources, affected):
+def test_snapshot_conflict_rolls_back_and_does_not_write_local(sources, affected, monkeypatch):
     args, _, inputs = sources
     raw = record("conflict")
     write_records(inputs, raw)
     engine = snapshot_engine(raw)
-    transaction = engine.begin.return_value
-    write = transaction.__enter__.return_value.exec_driver_sql
-    write.side_effect = None
-    write.return_value.rowcount = affected
+    original_update = script.update_snapshot_ps
+
+    def race(engine, *args):
+        model = script.snapshot.snapshot_model(engine)
+        with Session(engine) as session, session.begin():
+            row = session.get(model, 1)
+            if affected == 0:
+                row.payload = json.dumps({**raw, "notes": "concurrent"})
+            else:
+                session.add(model(doctor_id=row.doctor_id, order_sn=row.order_sn, payload=row.payload))
+        original_update(engine, *args)
+
+    monkeypatch.setattr(script, "update_snapshot_ps", race)
     options = args("--apply")
     assert script.run(options, engine)["failed"] == 1
-    assert transaction.__exit__.call_args.args[0] is script.snapshot.ConcurrentChangeError
+    expected = [{**raw, "notes": "concurrent"}] if affected == 0 else [raw, raw]
+    assert read_snapshots(engine) == expected
     assert read_records(inputs) == [raw]
     assert read_records(options.failure_file)[0]["error"] == "snapshot_write_ConcurrentChangeError"
 
@@ -434,15 +412,11 @@ def test_non_outpatient_skips_before_charge_lookup(
         del raw["inquiry_method"]
     else:
         raw["inquiry_method"] = payload_method
-    monkeypatch.setattr(script, "snapshot_columns", lambda engine: columns)
     charges = MagicMock()
     mapper = MagicMock()
     monkeypatch.setattr(script, "load_charges", charges)
     monkeypatch.setattr(script, "map_offline_drug_names", mapper)
-    engine = snapshot_engine(raw)
-    if columns:
-        rows = engine.connect.return_value.__enter__.return_value.exec_driver_sql.return_value.all.return_value
-        rows[0] = (*rows[0], column_method)
+    engine = snapshot_engine(raw, **dict.fromkeys(columns, column_method))
     options = args("--apply")
     counts = script.run(options, engine)
     assert counts["not_outpatient"] == 1 and not counts["failed"] and not counts["updated"]
@@ -451,7 +425,7 @@ def test_non_outpatient_skips_before_charge_lookup(
     assert "共 1 条，处理 0 条，跳过 1 条，失败 0 条" in output
     charges.assert_not_called()
     mapper.assert_not_called()
-    engine.begin.assert_not_called()
+    assert not engine.updates
     assert read_records(inputs) == [local]
     assert not options.failure_file.exists()
 
@@ -462,34 +436,32 @@ def test_outpatient_column_is_checked_on_read_and_write(sources, monkeypatch):
     write_records(inputs, local)
     raw = dict(local)
     del raw["inquiry_method"]
-    monkeypatch.setattr(script, "snapshot_columns", lambda engine: {"inquiry_method"})
-    engine = snapshot_engine(raw)
-    query = engine.connect.return_value.__enter__.return_value.exec_driver_sql
-    rows = query.return_value.all.return_value
-    rows[0] = (*rows[0], "门诊")
+    engine = snapshot_engine(raw, inquiry_method="门诊")
     counts = script.run(args("--apply"), engine)
     assert counts["snapshot_updated"] == counts["local_updated"] == 1
-    assert "inquiry_method" in query.call_args.args[0]
-    sql, params = engine.begin.return_value.__enter__.return_value.exec_driver_sql.call_args.args
-    assert "inquiry_method" in sql.partition("WHERE")[2]
-    assert "门诊" in sql or "门诊" in params
+    model = script.snapshot.snapshot_model(engine)
+    with Session(engine) as session, session.begin():
+        current = session.get(model, 1)
+        previous = current.payload
+        current.inquiry_method = "图文问诊"
+    with pytest.raises(script.snapshot.ConcurrentChangeError):
+        script.update_snapshot_ps(engine, ("820", "1", "outpatient"), previous, [], {"inquiry_method"})
     assert read_records(inputs)[0]["ps"][0]["decocting_method"] == "自煎"
 
 
 def test_snapshot_patient_column_and_payload_must_agree(sources, monkeypatch):
     args, _, inputs = sources
-    monkeypatch.setattr(script, "snapshot_columns", lambda engine: {"patient_id"})
     local = record("column")
     write_records(inputs, local)
-    engine = snapshot_engine()
-    query = engine.connect.return_value.__enter__.return_value.exec_driver_sql
-    query.return_value.all.return_value = [("column", 820, 1, json.dumps(record("column", patient=2)))]
+    engine = snapshot_engine(record("column", patient=2), patient_id=1)
     assert script.run(args("--apply"), engine)["failed"] == 1
     assert read_records(inputs) == [local]
     payload = {"ps": local["ps"], "inquiry_method": "门诊"}
-    query.return_value.all.return_value = [("column", 820, 1, json.dumps(payload))]
+    model = script.snapshot.snapshot_model(engine)
+    with Session(engine) as session, session.begin():
+        session.execute(update(model).values(payload=json.dumps(payload)))
     assert script.run(args("--apply"), engine)["updated"] == 1
-    assert "TRIM(patient_id)" in engine.begin.return_value.__enter__.return_value.exec_driver_sql.call_args.args[0]
+    assert read_snapshots(engine)[0]["ps"] == read_records(inputs)[0]["ps"]
     assert read_records(inputs)[0]["ps"][0]["decocting_method"] == "自煎"
 
 
@@ -516,7 +488,7 @@ def test_concurrent_edit_is_preserved_and_reported(sources, monkeypatch):
     monkeypatch.setattr(script, "normalize_ps", lambda *a, **kw: pytest.fail("已提交的快照不应再次清洗"))
     retry = args("--apply", "--retry-file", str(options.failure_file))
     assert script.run(retry, engine)["local_updated"] == 1
-    engine.begin.assert_called_once()
+    assert len(engine.updates) == 1
     assert read_records(inputs)[0]["notes"] == current["notes"]
     assert read_records(inputs)[0]["ps"][0]["decocting_method"] == "自煎"
 
@@ -587,7 +559,7 @@ def test_west_reversal_precedes_conversions_and_syncs_mirrors(west_sources, caps
     write_records(inputs, raw)
     engine = snapshot_engine(raw)
     assert script.run(args("--dry-run"), engine)["would_update"] == 1
-    engine.begin.assert_not_called()
+    assert not engine.updates
     assert read_records(inputs) == [raw]
     output = capsys.readouterr().out
     assert "本次配方颗粒换算：1 条病历，1 条药品明细" in output
@@ -603,7 +575,7 @@ def test_west_reversal_precedes_conversions_and_syncs_mirrors(west_sources, caps
     assert first["drugs"] == [{"drug_name": "天麻", "drug_num": 8, "unit_name": "g"}]
     assert second["prescription_items"]["items"] == [{"drug_name": "生姜", "drug_num": "5", "unit": "g"}]
     assert script.run(args("--apply"), engine)["unchanged"] == 1
-    engine.begin.assert_called_once()
+    assert len(engine.updates) == 1
 
 
 def test_west_fully_reversed_prescription_is_not_counted_as_merged(west_sources, capsys):
@@ -618,7 +590,7 @@ def test_west_fully_reversed_prescription_is_not_counted_as_merged(west_sources,
     assert read_records(inputs) == [{**raw, "ps": []}]
     assert "西区红冲：涉及 1 条病历，剔除 1 条明细，其中整张移除 1 张处方" in capsys.readouterr().out
     assert script.run(args("--apply"), engine)["unchanged"] == 1
-    engine.begin.assert_called_once()
+    assert len(engine.updates) == 1
 
 
 def test_west_missing_granule_factor_fails_without_writing(west_sources):
@@ -630,6 +602,6 @@ def test_west_missing_granule_factor_fails_without_writing(west_sources):
     engine = snapshot_engine(raw)
     options = args("--apply")
     assert script.run(options, engine)["failed"] == 1
-    engine.begin.assert_not_called()
+    assert not engine.updates
     assert read_records(inputs) == [raw]
     assert read_records(options.failure_file)[0]["record"] == raw

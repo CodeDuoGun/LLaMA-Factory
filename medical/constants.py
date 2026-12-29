@@ -274,9 +274,9 @@ DOCTORS_MAPPING = {
 DOCTOR_ORGANIZATIONS = {
     doctor_id: (organization_id, organization_name)
     for organization_id, organization_name, doctors in (
-        (1, "总院", (127, 150, 820, 953, 956, 968, 1519)),
+        (1, "总院", (127, 820, 953)),
         (2, "西区", (42, 164, 177, 181, 183, 403, 425, 718, 769, 1332)),
-        (3, "南区", (168, 414, 677)),
+        (3, "南区", (168, 677)),
     )
     for doctor_id in doctors
 }

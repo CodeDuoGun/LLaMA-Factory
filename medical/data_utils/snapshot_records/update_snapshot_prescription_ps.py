@@ -14,7 +14,8 @@
 
 """核对门诊收费明细、核销西区红冲、换算剂量、映射药名并合并同方；--apply 回写快照和本地 ps.
 
-python medical/data_utils/snapshot_records/update_snapshot_prescription_ps.py --enable-online-mapping --doctor  --limit 1000 --dry-run
+python medical/data_utils/snapshot_records/update_snapshot_prescription_ps.py --enable-online-mapping --doctor 刘根尚 --limit 12000 --dry-run
+python medical/data_utils/snapshot_records/update_snapshot_prescription_ps.py --enable-online-mapping --doctor 820 --limit 12000 --workers 8 --apply
 python medical/data_utils/snapshot_records/update_snapshot_prescription_ps.py --enable-online-mapping --doctor 820 953 --workers 8 --apply
 python medical/data_utils/snapshot_records/update_snapshot_prescription_ps.py --enable-online-mapping --apply --failure-file ps_failed.jsonl
 python medical/data_utils/snapshot_records/update_snapshot_prescription_ps.py --enable-online-mapping --apply --retry-file ps_failed.jsonl
@@ -33,7 +34,8 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 
-from sqlalchemy import inspect
+from sqlalchemy import func, literal, select, update
+from sqlalchemy.orm import Session
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -47,7 +49,7 @@ from medical.data_utils.raw_data_clear.reprocess_xiqu_order_sn import (  # noqa:
     atomic_replace_many,
     replace_top_level_field,
 )
-from medical.data_utils.snapshot_records import update_snapshot_drug_names as snapshot  # noqa: E402
+from medical.data_utils.snapshot_records import snapshot_orm as snapshot  # noqa: E402
 from medical.data_utils.snapshot_records.snapshot_charges import MissingCharge, load_charges  # noqa: E402
 from medical.data_utils.snapshot_records.snapshot_prescriptions import format_ps_text, normalize_ps  # noqa: E402
 
@@ -88,21 +90,21 @@ def load_labels(root, doctors):
 
 
 def snapshot_columns(engine):
-    return {column["name"] for column in inspect(engine).get_columns(snapshot.TABLE)}
+    return set(snapshot.snapshot_model(engine).__table__.columns.keys())
 
 
 def fetch_snapshots(engine, doctor, batch, columns):
     """按医生和订单批查；只接受三键完全匹配且表列与 payload 不冲突的快照."""
     orders = sorted({key[2] for key in batch})
-    patient = "patient_id" if "patient_id" in columns else "NULL"
-    method = ", inquiry_method" if "inquiry_method" in columns else ""
-    marks = ", ".join(["%s"] * len(orders))
-    sql = (
-        f"SELECT order_sn, doctor_id, {patient}, payload{method} FROM {snapshot.TABLE} "
-        f"WHERE doctor_id = %s AND order_sn IN ({marks})"
-    )
-    with engine.connect() as conn:
-        rows = conn.exec_driver_sql(sql, (doctor, *orders)).all()
+    model = snapshot.snapshot_model(engine)
+    patient = model.patient_id if "patient_id" in columns else literal(None)
+    method = "inquiry_method" in columns
+    fields = [model.order_sn, model.doctor_id, patient, model.payload]
+    if method:
+        fields.append(model.inquiry_method)
+    statement = select(*fields).where(model.doctor_id == doctor, model.order_sn.in_(orders))
+    with Session(engine) as session:
+        rows = session.execute(statement).all()
 
     matches = defaultdict(list)
     for sn, doctor_id, patient_id, raw, *extra in rows:
@@ -129,18 +131,31 @@ def fetch_snapshots(engine, doctor, batch, columns):
 
 def update_snapshot_ps(engine, key, raw, updated, columns):
     """按三键和读取时的原始快照更新一行，拒绝覆盖并发改动."""
-    patient = "TRIM(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.patient_id')))"
+    model = snapshot.snapshot_model(engine)
+    patient = func.json_extract(model.payload, "$.patient_id")
+    if engine.dialect.name != "sqlite":
+        patient = func.json_unquote(patient)
+    patient = func.trim(patient)
     if "patient_id" in columns:
-        patient = f"COALESCE(NULLIF(TRIM(patient_id), ''), {patient})"
-    # 独立列不在下方 payload 并发校验中，写入时还需再次确认问诊方式。
-    method_guard = " AND TRIM(inquiry_method) = '门诊'" if "inquiry_method" in columns else ""
-    sql = (
-        f"UPDATE {snapshot.TABLE} SET payload = JSON_REPLACE(payload, '$.ps', JSON_EXTRACT(%s, '$')) "
-        f"WHERE doctor_id = %s AND {patient} = %s AND order_sn = %s AND BINARY payload = BINARY %s{method_guard}"
-    )
+        patient = func.coalesce(func.nullif(func.trim(model.patient_id), ""), patient)
+
     data = json.dumps(updated, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    with engine.begin() as conn:
-        if conn.exec_driver_sql(sql, (data, *key, raw)).rowcount != 1:
+    statement = (
+        update(model)
+        .where(
+            model.doctor_id == key[0],
+            patient == key[1],
+            model.order_sn == key[2],
+            snapshot.original_payload(engine, model.payload, raw),
+        )
+        .values(payload=func.json_replace(model.payload, "$.ps", func.json_extract(data, "$")))
+        .execution_options(synchronize_session=False)
+    )
+    # 独立列不在 payload 并发校验中，写入时还需再次确认问诊方式。
+    if "inquiry_method" in columns:
+        statement = statement.where(func.trim(model.inquiry_method) == "门诊")
+    with Session(engine) as session, session.begin():
+        if session.execute(statement).rowcount != 1:
             raise snapshot.ConcurrentChangeError
 
 

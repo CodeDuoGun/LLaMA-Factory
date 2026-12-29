@@ -2739,9 +2739,7 @@ async def process_mysql_records(args: argparse.Namespace) -> tuple[int, int, int
     if getattr(args, "save_to", "mysql") not in ("mysql", "both"):
         raise ValueError("mysql 数据源处理结果必须写回 mysql（--save-to mysql/both）")
 
-    # 1) Read the complete fixed MySQL worklist first.
-    #    SELECT * FROM mlops_annotation_medical_record
-    #    WHERE doctor_id = 97 AND status IN ('unprocessed', 'problem');
+    # 按医生和标注状态读取完整任务列表，后续再排除已完成的记录。
     mysql_records = _load_mysql_records(args)
     logger.info(f"本次从数据库按 filter 条件读取 {len(mysql_records)} 条")
     if not mysql_records:

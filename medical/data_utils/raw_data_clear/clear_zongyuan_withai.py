@@ -312,8 +312,6 @@ def build_record_payload(
         "patient_appeal": _text(record.get("patient_appeal")),
         "doctor_appeal": _text(record.get("doc_ass_stu_appeal")),
         "new_medical_history": new_medical_history,
-        "admin_face_describe": physical_exam,
-        "admin_report_describe": auxiliary_exam,
         "allergic_history": _text(record.get("allergic_history")),
         "old_medical_history": _text(record.get("old_medical_history")),
         "personal_history": _text(record.get("personal_history")),
@@ -327,6 +325,12 @@ def build_record_payload(
             "diagnosis_disease": _text(record.get("diagnosis_disease")),
         },
     }
+    if physical_exam and physical_exam!="无":
+        input_payload["admin_face_describe"]=physical_exam
+    if auxiliary_exam and auxiliary_exam!="无":
+        input_payload["admin_report_describe"]=auxiliary_exam
+
+
     if previous_context:
         input_payload.update(previous_context)
     return input_payload

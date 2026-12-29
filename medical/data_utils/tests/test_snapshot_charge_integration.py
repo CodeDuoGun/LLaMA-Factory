@@ -18,10 +18,10 @@ import pytest
 from openpyxl import Workbook
 
 from medical.data_utils.snapshot_records import update_snapshot_prescription_ps as script
+from medical.data_utils.tests.snapshot_db import snapshot_engine
 from medical.data_utils.tests.test_update_snapshot_prescription_ps import (
     read_records,
     record,
-    snapshot_engine,
     write_records,
 )
 
@@ -41,7 +41,6 @@ def setup_run(tmp_path, monkeypatch, raw):
     write_records(tmp_path / "labeled" / folder / "medical_records_labeled.jsonl")
     write_records(inputs, raw)
     mapper = MagicMock()
-    monkeypatch.setattr(script, "snapshot_columns", lambda engine: set())
     monkeypatch.setattr(script, "map_offline_drug_names", mapper)
     args = script.parse_args(["--doctor", doctor, "--apply"])
     args.processed_dir = tmp_path / "processed"
@@ -81,13 +80,13 @@ def test_west_matches_visit_date_and_keeps_reissued_charge(tmp_path, monkeypatch
         assert "处方表未匹配=1" in output and "跳过 1 条，失败 0 条" in output
         assert read_records(inputs) == [raw]
         mapper.assert_not_called()
-        engine.begin.assert_not_called()
+        assert not engine.updates
         assert not args.failure_file.exists()
     else:
         assert counts["updated"] == 1 and not counts["merged_prescriptions"]
         assert read_records(inputs)[0]["ps"][0]["drugs"] == [drug]
         assert script.run(args, engine)["unchanged"] == 1
-        engine.begin.assert_called_once()
+        assert len(engine.updates) == 1
 
 
 def test_general_hospital_uses_encounter_for_dose_and_excludes_refunds(tmp_path, monkeypatch):
@@ -114,7 +113,7 @@ def test_general_hospital_uses_encounter_for_dose_and_excludes_refunds(tmp_path,
     assert updated["usage_type"] == "水煎服"
     assert updated["prescription_items"]["drugs"] == [{"drug_name": "生姜", "drug_num": "5", "unit_name": "g"}]
     assert script.run(args, engine)["unchanged"] == 1
-    engine.begin.assert_called_once()
+    assert len(engine.updates) == 1
 
 
 @pytest.mark.parametrize("mode", ["--dry-run", "--apply"])
@@ -138,5 +137,5 @@ def test_general_skips_missing_and_refunded_prescriptions(tmp_path, monkeypatch,
     args.dry_run = mode == "--dry-run"
     assert script.run(args, engine) == {"missing_prescription": 1}
     mapper.assert_not_called()
-    engine.begin.assert_not_called()
+    assert not engine.updates
     assert read_records(inputs) == [raw] and not args.failure_file.exists()

@@ -41,10 +41,10 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    func,
     insert,
     inspect,
     literal,
-    text,
     update,
 )
 from sqlalchemy.dialects.mssql import DATETIME2
@@ -62,7 +62,7 @@ DEFAULT_AI_OPERATOR = "AI"
 DEFAULT_HUMAN_OPERATOR = "HUMAN"
 DEFAULT_AI_PROCESSING_VERSION = "2026-07-28"
 DEFAULT_STATUS = "unprocessed"
-PROTECTED_IMPORT_STATUSES = frozenset({"labeld", "labeled","initial_labeled", "deleted", "problem", "labeling"})
+PROTECTED_IMPORT_STATUSES = frozenset({"labeld","initial_labeled", "deleted", "problem", "labeling"})
 
 NAME_USE_LIMIT_ID_MAPPING = {
     "饮片": 1,
@@ -222,6 +222,14 @@ def _datetime_at_second_precision(value: Any) -> datetime | None:
     return parsed.replace(microsecond=0)
 
 
+def _schema_ops(connection):
+    """只在修改表结构时加载 Alembic，普通读写不依赖迁移环境."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    return Operations(MigrationContext.configure(connection))
+
+
 def set_created_at_second_precision(manager: "DBManager", table_name: str) -> None:
     """Alter an existing ``created_at`` column to store seconds without fractions."""
     table = manager.refresh_table(table_name)
@@ -230,35 +238,32 @@ def set_created_at_second_precision(manager: "DBManager", table_name: str) -> No
         raise ValueError(f"数据表 {table_name} 不存在 created_at 字段")
 
     dialect = manager.engine.dialect
-    preparer = dialect.identifier_preparer
-    quoted_table = preparer.format_table(table)
-    quoted_column = preparer.quote(column.name)
-    nullable = "NULL" if column.nullable else "NOT NULL"
-    if dialect.name == "mysql":
-        definition = f"DATETIME(0) {nullable}"
-        if column.server_default is not None:
-            definition += f" DEFAULT {column.server_default.arg}"
-        if column.server_onupdate is not None:
-            onupdate = getattr(column.server_onupdate, "arg", None)
-            if onupdate is None:
-                raise ValueError("无法安全保留 created_at 的 ON UPDATE 子句，请先手动检查字段定义")
-            definition += f" ON UPDATE {onupdate}"
-        if column.comment is not None:
-            escaped_comment = column.comment.replace("'", "''")
-            definition += f" COMMENT '{escaped_comment}'"
-        statement = f"ALTER TABLE {quoted_table} MODIFY COLUMN {quoted_column} {definition}"
-    elif dialect.name == "mssql":
-        statement = f"ALTER TABLE {quoted_table} ALTER COLUMN {quoted_column} DATETIME2(0) {nullable}"
-    elif dialect.name == "postgresql":
-        statement = (
-            f"ALTER TABLE {quoted_table} ALTER COLUMN {quoted_column} "
-            f"TYPE TIMESTAMP(0) WITHOUT TIME ZONE USING date_trunc('second', {quoted_column})"
-        )
-    else:
+    if dialect.name not in {"mysql", "mssql", "postgresql"}:
         raise ValueError(f"暂不支持 {dialect.name} 数据库自动调整 created_at 精度")
 
+    options = {}
+    if dialect.name == "postgresql":
+        # Alembic 的 USING 参数只接受字符串，交由方言编译器生成截断表达式。
+        expression = func.date_trunc("second", column)
+        options["postgresql_using"] = str(
+            expression.compile(dialect=dialect, compile_kwargs={"literal_binds": True, "include_table": False})
+        )
+    elif dialect.name == "mysql" and column.server_onupdate is not None:
+        # MySQL 反射将自动更新时间保存在 server_default 中，不能静默丢弃独立的更新规则。
+        raise ValueError("无法安全保留 created_at 的自动更新时间，请先手动检查字段定义")
+
     with manager.connection(transactional=True) as connection:
-        connection.execute(text(statement))
+        _schema_ops(connection).alter_column(
+            table.name,
+            column.name,
+            schema=table.schema,
+            type_=_datetime_second_precision_type().dialect_impl(dialect),
+            existing_type=column.type,
+            existing_nullable=column.nullable,
+            existing_server_default=column.server_default,
+            existing_comment=column.comment,
+            **options,
+        )
     manager.refresh_table(table_name)
 
 
@@ -485,22 +490,9 @@ def add_column_with_type_default(
 
     sql_type = _sqlalchemy_column_type(column_type, string_length=string_length)
     default_value = default_value_for_column_type(column_type)
-    dialect = manager.engine.dialect
-    preparer = dialect.identifier_preparer
-    quoted_table = preparer.quote(table_name)
-    quoted_column = preparer.quote(column_name)
-    type_sql = sql_type.compile(dialect=dialect)
-    default_sql = str(
-        literal(default_value, type_=sql_type).compile(
-            dialect=dialect,
-            compile_kwargs={"literal_binds": True},
-        )
-    )
-    statement = text(
-        f"ALTER TABLE {quoted_table} ADD COLUMN {quoted_column} {type_sql} NOT NULL DEFAULT {default_sql}"
-    )
+    column = Column(column_name, sql_type, nullable=False, server_default=literal(default_value, type_=sql_type))
     with manager.connection(transactional=True) as connection:
-        connection.execute(statement)
+        _schema_ops(connection).add_column(table_name, column)
     manager.refresh_table(table_name)
     return True
 
@@ -514,12 +506,8 @@ def drop_column(manager: "DBManager", table_name: str, column_name: str) -> bool
     if column_name not in column_names:
         return False
 
-    preparer = manager.engine.dialect.identifier_preparer
-    quoted_table = preparer.quote(table_name)
-    quoted_column = preparer.quote(column_name)
-    statement = text(f"ALTER TABLE {quoted_table} DROP COLUMN {quoted_column}")
     with manager.connection(transactional=True) as connection:
-        connection.execute(statement)
+        _schema_ops(connection).drop_column(table_name, column_name)
     manager.refresh_table(table_name)
     return True
 

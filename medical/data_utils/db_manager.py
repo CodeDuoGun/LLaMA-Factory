@@ -18,7 +18,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import MetaData, Table, create_engine, delete, func, insert, select, text, update
+from sqlalchemy import MetaData, Table, create_engine, delete, func, insert, select, update
 from sqlalchemy.engine import Connection, Engine, Result
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
@@ -103,7 +103,7 @@ class DBManager:
         """检查数据库是否可连接."""
         try:
             with self.connection() as connection:
-                connection.execute(text("SELECT 1"))
+                connection.execute(select(1))
             return True
         except SQLAlchemyError:
             return False

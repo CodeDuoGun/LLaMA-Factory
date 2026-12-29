@@ -16,8 +16,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from openpyxl import Workbook
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.orm import Session
 
 from medical.data_utils import clear_tool
+from medical.data_utils.drug_replacement import DrugReplacement as Drug
 
 
 def _write_workbook(path, *rows):
@@ -42,22 +45,19 @@ def manual_db(tmp_path, monkeypatch):
 
     manager = db_manager.DBManager(f"sqlite:///{tmp_path / 'manual.sqlite'}")
     monkeypatch.setattr(db_manager, "db_manager", manager)
-    with manager.engine.begin() as conn:
-        conn.exec_driver_sql(
-            "CREATE TABLE mlops_drug_replace_name (doctor_id INTEGER NOT NULL, drug_name TEXT NOT NULL, "
-            "replace_name TEXT NOT NULL, organization_id INTEGER NOT NULL, organization_name TEXT NOT NULL, "
-            "created_by TEXT, updated_by TEXT)"
-        )
-        conn.exec_driver_sql(
-            "INSERT INTO mlops_drug_replace_name (doctor_id, drug_name, replace_name, organization_id, organization_name)"
-            " VALUES (?, ?, ?, 3, '南区')",
-            [
-                (168, "川断", "续断"),
-                (168, "半夏", "清半夏"),
-                (677, "半夏", "法半夏"),
-                (168, "山芍", ""),
-            ],
-        )
+    Drug.__table__.create(manager.engine)
+    with Session(manager.engine) as session, session.begin():
+        for doctor, name, target in [
+            (168, "川断", "续断"),
+            (168, "半夏", "清半夏"),
+            (677, "半夏", "法半夏"),
+            (168, "山芍", ""),
+        ]:
+            session.add(
+                Drug(
+                    doctor_id=doctor, drug_name=name, replace_name=target, organization_id=3, organization_name="南区"
+                )
+            )
     yield manager
     manager.close()
 
@@ -69,10 +69,8 @@ def test_manual_mapping_only_by_default(mapping_files, manual_db):
     clear_tool.map_offline_drug_names(ps, 168, mapping_path=excel.with_name("missing.xlsx"))
     assert [drug["drug_name"] for drug in drugs] == ["续断", "山芍", "云苓"]
     assert unmatched.read_text(encoding="utf-8").splitlines() == ["山芍 - doctor_id=168", "云苓 - doctor_id=168"]
-    with manual_db.connection() as conn:
-        rows = conn.exec_driver_sql(
-            "SELECT drug_name FROM mlops_drug_replace_name WHERE replace_name = '' ORDER BY drug_name"
-        ).all()
+    with Session(manual_db.engine) as session:
+        rows = session.execute(select(Drug.drug_name).filter_by(replace_name="").order_by(Drug.drug_name)).all()
         assert rows == [("山芍",)]
 
 
@@ -86,10 +84,8 @@ def test_registers_misses_in_only_one_destination(mapping_files, manual_db, save
         assert not unmatched.exists()
     else:
         assert unmatched.read_text(encoding="utf-8") == "云苓 - doctor_id=168\n"
-    with manual_db.connection() as conn:
-        records = conn.exec_driver_sql(
-            "SELECT replace_name FROM mlops_drug_replace_name WHERE doctor_id = 168 AND drug_name = '云苓'"
-        ).all()
+    with Session(manual_db.engine) as session:
+        records = session.execute(select(Drug.replace_name).filter_by(doctor_id=168, drug_name="云苓")).all()
         assert records == ([("",)] if save_to_db else [])
 
 
@@ -108,13 +104,11 @@ def test_master_name_without_manual_mapping_is_not_registered(mapping_files, man
     excel, unmatched = mapping_files
     _write_workbook(excel, ["药品名称", "药品别名"], ["烫水蛭", ""])
     ps = {"drug_process_name": "饮片", "drugs": [{"drug_name": "烫水蛭"}]}
-    clear_tool.map_offline_drug_names(
-        ps, 127, mapping_path=excel, enable_online_mapping=True, save_to_db=save_to_db
-    )
+    clear_tool.map_offline_drug_names(ps, 127, mapping_path=excel, enable_online_mapping=True, save_to_db=save_to_db)
     assert ps["drugs"] == [{"drug_name": "烫水蛭"}]
     assert not unmatched.exists()
-    with manual_db.connection() as conn:
-        assert not conn.exec_driver_sql("SELECT drug_name FROM mlops_drug_replace_name WHERE doctor_id = 127").all()
+    with Session(manual_db.engine) as session:
+        assert not session.execute(select(Drug.drug_name).filter_by(doctor_id=127)).all()
 
 
 def test_local_misses_are_scoped_to_doctor(mapping_files, manual_db):
@@ -136,10 +130,9 @@ def test_manual_then_online_only_registers_final_misses(mapping_files, manual_db
             ps, doctor, mapping_path=excel, order_sn="first", enable_online_mapping=True, save_to_db=True
         )
         assert [drug["drug_name"] for drug in drugs] == expected
-    with manual_db.connection() as conn:
-        rows = conn.exec_driver_sql(
-            "SELECT doctor_id, drug_name FROM mlops_drug_replace_name WHERE replace_name = '' "
-            "ORDER BY doctor_id, drug_name"
+    with Session(manual_db.engine) as session:
+        rows = session.execute(
+            select(Drug.doctor_id, Drug.drug_name).filter_by(replace_name="").order_by(Drug.doctor_id, Drug.drug_name)
         ).all()
         assert rows == [(168, "山芍"), (168, "清半夏")]
     assert not unmatched.exists()
@@ -153,10 +146,11 @@ def test_new_names_include_doctor_and_organization(mapping_files, manual_db, doc
         clear_tool.map_offline_drug_names(
             ps, doctor, mapping_path=excel, enable_online_mapping=online, save_to_db=True
         )
-    with manual_db.connection() as conn:
-        rows = conn.exec_driver_sql(
-            "SELECT doctor_id, organization_id, organization_name, replace_name "
-            "FROM mlops_drug_replace_name WHERE drug_name = '云苓'"
+    with Session(manual_db.engine) as session:
+        rows = session.execute(
+            select(Drug.doctor_id, Drug.organization_id, Drug.organization_name, Drug.replace_name).filter_by(
+                drug_name="云苓"
+            )
         ).all()
         assert rows == [(int(doctor), org_id, org_name, "")]
 
@@ -169,15 +163,12 @@ def test_pending_rows_are_unique_and_manual_edits_take_effect(mapping_files, man
         clear_tool.map_offline_drug_names(ps, doctor, mapping_path=excel, save_to_db=True)
         assert [drug["drug_name"] for drug in ps["drugs"]] == names
 
-    with manual_db.engine.begin() as conn:
-        rows = conn.exec_driver_sql(
-            "SELECT doctor_id, drug_name FROM mlops_drug_replace_name WHERE replace_name = '' "
-            "ORDER BY doctor_id, drug_name"
+    with Session(manual_db.engine) as session, session.begin():
+        rows = session.execute(
+            select(Drug.doctor_id, Drug.drug_name).filter_by(replace_name="").order_by(Drug.doctor_id, Drug.drug_name)
         ).all()
         assert rows == [(168, "云苓"), (168, "山芍"), (677, "云苓"), (677, "山芍")]
-        conn.exec_driver_sql(
-            "UPDATE mlops_drug_replace_name SET replace_name = '茯苓' WHERE doctor_id = 168 AND drug_name = '云苓'"
-        )
+        session.execute(update(Drug).filter_by(doctor_id=168, drug_name="云苓").values(replace_name="茯苓"))
 
     clear_tool.map_offline_drug_names(ps, 168, mapping_path=excel, save_to_db=True)
     assert [drug["drug_name"] for drug in ps["drugs"]] == ["山芍", "茯苓", "茯苓", ""]
@@ -193,10 +184,8 @@ def test_concurrent_missing_drug_is_registered_once(mapping_files, manual_db):
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(register, range(12)))
-    with manual_db.connection() as conn:
-        rows = conn.exec_driver_sql(
-            "SELECT replace_name FROM mlops_drug_replace_name WHERE doctor_id = 677 AND drug_name = '云苓'"
-        ).all()
+    with Session(manual_db.engine) as session:
+        rows = session.execute(select(Drug.replace_name).filter_by(doctor_id=677, drug_name="云苓")).all()
         assert rows == [("",)]
 
 
@@ -207,7 +196,7 @@ def test_no_db_for_doctors_without_organization(mapping_files, manual_db, monkey
     def unexpected(*args, **kwargs):
         pytest.fail("未配置机构的医生不应访问数据库")
 
-    monkeypatch.setattr(manual_db, "connection", unexpected)
+    monkeypatch.setattr(manual_db.engine, "connect", unexpected)
     ps = {"drug_process_name": "颗粒", "drugs": [{"drug_name": "川断"}, {"drug_name": "未知药"}]}
     clear_tool.map_offline_drug_names(ps, doctor, mapping_path=excel)
     assert ps["drugs"][0]["drug_name"] == "川断"
@@ -219,15 +208,17 @@ def test_no_db_for_doctors_without_organization(mapping_files, manual_db, monkey
 
 def test_conflicting_replacements_are_rejected(mapping_files, manual_db):
     excel, _ = mapping_files
-    with manual_db.engine.begin() as conn:
-        conn.exec_driver_sql(
-            "INSERT INTO mlops_drug_replace_name VALUES (677, '半夏', '清半夏', 3, '南区', NULL, NULL)"
+    with Session(manual_db.engine) as session, session.begin():
+        session.execute(
+            insert(Drug).values(
+                doctor_id=677, drug_name="半夏", replace_name="清半夏", organization_id=3, organization_name="南区"
+            )
         )
     ps = {"drug_process_name": "饮片", "drugs": [{"drug_name": "半夏"}, {"drug_name": "未知药"}]}
     with pytest.raises(ValueError, match="冲突"):
         clear_tool.map_offline_drug_names(ps, 677, mapping_path=excel)
-    with manual_db.connection() as conn:
-        assert conn.exec_driver_sql("SELECT COUNT(*) FROM mlops_drug_replace_name").scalar_one() == 5
+    with Session(manual_db.engine) as session:
+        assert session.scalar(select(func.count()).select_from(Drug)) == 5
 
 
 @pytest.mark.parametrize("process", ["西药", "中成药", "保健品", "", None])

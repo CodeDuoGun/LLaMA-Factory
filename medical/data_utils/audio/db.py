@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from medical.config import config
 from medical.utils.log import logger
@@ -104,7 +104,7 @@ def check_database_connection():
     """检查数据库连接是否正常"""
     try:
         with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+            conn.execute(select(1))
         return True
     except Exception as e:
         print(f"数据库连接失败：{e}")

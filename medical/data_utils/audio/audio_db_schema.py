@@ -1,5 +1,5 @@
 """app/models/audio_label.py - 音频标签模型"""
-from sqlalchemy import Column, Integer, String, Boolean, TIMESTAMP, text
+from sqlalchemy import Column, Integer, String, Boolean, TIMESTAMP, func
 from sqlalchemy.dialects.mysql import JSON
 from sqlalchemy.orm import declarative_base
 
@@ -17,5 +17,5 @@ class AudioLable(Base):
     aduio_lable_json = Column(JSON)
     operator_name = Column(String(30), default="")
     is_valid = Column(Boolean, default=True)
-    created_at = Column(TIMESTAMP, server_default=text("CURRENT_TIMESTAMP"))
-    updated_at = Column(TIMESTAMP, server_default=text("CURRENT_TIMESTAMP"), onupdate=text("CURRENT_TIMESTAMP"))
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+    updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
