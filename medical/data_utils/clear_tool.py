@@ -664,10 +664,12 @@ def map_offline_drug_names(
     mapping_path: Path = DEFAULT_DRUG_MAPPING_PATH,
     enable_online_mapping: bool = False,
     save_to_db: bool = False,
+    unmatched_names: set[str] | None = None,
 ) -> None:
     """先按医生查人工替换，再按需用替换后或原药名匹配主药品 Excel。
 
     未匹配药名默认只登记到本地清单，save_to_db=True 时只登记到人工映射表。
+    传入 unmatched_names 时仅收集到该集合，不写入文件或映射表。
     """
     if _text(prescription.get("drug_process_name")) not in {"饮片", "颗粒", "粉剂", "膏方"}:
         return
@@ -707,7 +709,9 @@ def map_offline_drug_names(
         if standard != name:
             for drug in entries:
                 drug["drug_name"] = standard
-    if save_to_db and manual and unmatched:
+    if unmatched_names is not None:
+        unmatched_names.update(unmatched)
+    elif save_to_db and manual and unmatched:
         _register_unmatched_drugs(doctor, set(unmatched))
     elif not save_to_db and unmatched:
         unmatched = [" ".join(name.splitlines()) for name in unmatched]

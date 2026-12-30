@@ -20,6 +20,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -87,7 +88,9 @@ def encounter_mapping(record_file: Path, keys: set[tuple[str, str]]) -> dict[tup
     return mapping
 
 
-def prepare_file(path: Path, record_file: Path, prescription_file: Path) -> tuple[bytes, bytes, int, int]:
+def prepare_file(
+    path: Path, record_file: Path, prescription_file: Path, *, issues: list[dict] | None = None
+) -> tuple[bytes, bytes, int, int]:
     """Resolve each exact patient/order pair through source medical-record ID to encounter ID."""
     original = path.read_bytes()
     lines = original.decode("utf-8").splitlines(keepends=True)
@@ -109,11 +112,23 @@ def prepare_file(path: Path, record_file: Path, prescription_file: Path) -> tupl
     groups = {join: group.reset_index(drop=True) for join, group in frame.groupby("_join_id", sort=False)}
     missing = encounters - groups.keys()
     # Multiple medical records for the same encounter use the same original prescription grouping.
-    prescriptions = {join: zy.phase2_build_prescriptions(rows) for join, rows in groups.items()}
+    prescriptions = {}
+    rejected = {}
+    for join, rows in groups.items():
+        try:
+            prescriptions[join] = zy.phase2_build_prescriptions(rows)
+        except zy.PrescriptionGroupingError as exc:
+            # 处方号回填等调用方不能把原 ps 误当成已通过校验的重建结果。
+            if issues is None:
+                raise
+            rejected[join] = str(exc)
     changed = 0
     for i, record in records:
         key = record_key(record)
         encounter = next(iter(mapping[key]))
+        if encounter in rejected and issues is not None:
+            issues.append(zy.prescription_issue(rejected[encounter], encounter, record, groups[encounter]))
+            continue
         if encounter in missing:
             print(
                 f"[跳过] {path}:{i + 1} patient_id={key[0]} order_sn={key[1]} "
@@ -150,6 +165,7 @@ def main() -> None:
         if not doctors:
             parser.error("找不到该总院医生的源表")
     plans = []
+    issues = []
     totals = 0
     for name, record_file, prescription_file in doctors:
         paths = sorted(args.processed_dir.glob(f"doctor_*_{name}/medical_records_ai.jsonl"))
@@ -157,14 +173,15 @@ def main() -> None:
             print(f"[{name}] 没有目标 medical_records_ai.jsonl，跳过", flush=True)
         for path in paths:
             print(f"[{name}] 预检 {path}", flush=True)
-            original, updated, total, changed = prepare_file(path, record_file, prescription_file)
+            original, updated, total, changed = prepare_file(path, record_file, prescription_file, issues=issues)
             totals += total
             print(f"[{name}] 唯一匹配 {total} 条，ps 变更 {changed} 条", flush=True)
             if original != updated:
                 plans.append((path, original, updated))
     if args.dry_run:
-        print(f"预检完成：{totals} 条病历，{len(plans)} 个文件待更新；未写入")
+        print(f"预检完成：{totals} 条病历，组方异常跳过 {len(issues)} 条，{len(plans)} 个文件待更新；未写入")
     else:
+        zy.write_prescription_issues(issues, zy.REVIEW_DIR / datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
         _atomic_replace_files(plans)
         print(f"更新完成：校验 {totals} 条病历，写回 {len(plans)} 个文件，仅修改 ps")
 

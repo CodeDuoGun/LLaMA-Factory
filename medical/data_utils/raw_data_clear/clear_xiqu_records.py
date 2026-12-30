@@ -14,6 +14,13 @@
 
 """清洗 medical/data/二期西区 下的医生病历和处方明细，生成逐条 JSONL 数据集。"""
 
+# 入口 main 按处理目的分流，两条路径都使用“医生名 病历.xlsx”和“医生名.xlsx”这对源表。
+#   默认重建：process_doctor 按门诊号、就诊日期关联病历行与收费明细，build_record 组装
+#   病历和 ps，最后生成病历级 order_sn，覆盖该医生的 medical_records_ai.jsonl。
+#   检查回填：--update-examination-descriptions 从现有 JSONL 反查原始就诊，
+#   只同步体格检查、辅助检查两个描述字段。--dry-run 仅用于这条路径。
+# 表中以下划线开头的派生列只用于清洗和匹配，不随整行导出。
+
 from __future__ import annotations
 
 import argparse
@@ -109,6 +116,8 @@ class PatientIdAllocator:
         output_dir: Path,
         doctor_outputs: list[tuple[str, int | None]] | None = None,
     ) -> None:
+        # 同一患者可以看多位医生。先从指定范围内的旧结果恢复映射，再为新证件分配 ID。
+        # 双向登记可同时发现“一证多号”和“一号多证”，遇到冲突不能由后读入的文件覆盖。
         self.card_to_id: dict[str, int] = {}
         self.id_to_card: dict[int, str] = {}
         if doctor_outputs is None:
@@ -158,6 +167,7 @@ class PatientIdAllocator:
                         raise ValueError(f"{path}:{line_number} 的 patient_id 不是整数") from None
                     self._register(card, patient_id, f"{path}:{line_number}")
 
+        # 只在已有最大值之后递增，不回收中间空号，以免旧引用指向另一位患者。
         self.next_id = max(self.id_to_card, default=0) + 1
 
     def _register(self, card: str, patient_id: int, source: str) -> None:
@@ -174,6 +184,7 @@ class PatientIdAllocator:
 
     def get_or_create(self, idcard: Any) -> int | None:
         card = normalize_patient_idcard(idcard)
+        # 证件号缺失时保留空 ID，不能把所有空证件号当作同一人，也不按姓名猜测。
         if not card:
             return None
         if card in self.card_to_id:
@@ -262,6 +273,8 @@ def has_history_content(value: Any) -> bool:
     )
     labels = ("既往史", "过敏史", "个人史", "家族史")
     relatives = ("父母", "父亲", "母亲", "兄弟姐妹", "兄弟", "姐妹", "直系亲属", "家族成员")
+    # 逐分句判断，避免“否认甲病，曾患乙病”因开头是否定词被整体判为无病史。
+    # 去掉字段名、亲属称谓只为识别否定前缀，不改写或迁移病历中的原文。
     clauses = re.split(r"[\r\n,，;；。]+", text)
 
     for clause in clauses:
@@ -294,6 +307,7 @@ def classify_diagnosis_by_rule(diagnosis: Any) -> dict[str, str]:
 
     western = _extract_labeled_diagnosis(text, "西医诊断")
     chinese = _extract_labeled_diagnosis(text, "中医诊断")
+    # 无明确标签时用 diagnosis_illness 保留原文，不凭关键词推断中医病名或证候。
     if not western and not chinese:
         result["diagnosis_illness"] = text
         return result
@@ -302,6 +316,7 @@ def classify_diagnosis_by_rule(diagnosis: Any) -> dict[str, str]:
     syndromes = []
     for text in chinese:
         for item in _split_chinese_diagnoses(text):
+            # 仅拆出末尾括号中以“证”结尾的内容。其他括注仍属于原病名。
             match = re.match(r"^(.*?)[（(]([^（）()]*证)[）)]\s*$", item)
             if match:
                 sickness, syndrome = match.groups()
@@ -323,8 +338,7 @@ def classify_diagnosis_by_rule(diagnosis: Any) -> dict[str, str]:
 def _extract_labeled_diagnosis(text: str, label: str) -> list[str]:
     pattern = rf"{label}\s*[:：]\s*([\s\S]*?)(?=(?:\n\s*)?(?:西医诊断|中医诊断)\s*[:：]|$)"
     matches = re.findall(pattern, text)
-    # Some exported notes repeat a clean diagnosis label after a long copied
-    # clinical narrative. Prefer the shortest labeled section in that case.
+    # 部分导出记录在大段复制的病历正文后重复给出简短诊断，同一标签取最短的非空段。
     nonempty = [match.strip() for match in matches if match.strip()]
     if len(nonempty) > 1:
         matches = [min(nonempty, key=len)]
@@ -339,6 +353,7 @@ def _split_chinese_diagnoses(text: str) -> list[str]:
     text = re.sub(r"\s+(?=(?:\d+|[一二三四五六七八九十]+)[.、．])", "\n", text.strip())
     pieces = []
     current = []
+    # 只在括号外按分隔符拆病名，括号内并列的证候留到上层单独拆分。
     bracket_depth = 0
     for character in text:
         if character in "（(":
@@ -426,6 +441,8 @@ def build_usage_desc(dose_count: Any, frequency: Any) -> str:
 
 def build_use_limit(usage_desc: str) -> str:
     """按 usage_desc 生成兼容数据集的用量限制：剂数_每日次数。"""
+    # 例如“共7剂，每日两次”编码为 7_2。只有剂数时保留 7，不为缺失的频次补默认值；
+    # 只有频次且无法识别次数时保留原文，因此单段值不能一概解释为剂数。
     if not usage_desc:
         return ""
     count_match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*剂", usage_desc)
@@ -445,6 +462,8 @@ def prepare_record_data(path: Path) -> pd.DataFrame:
     records["_mzh"] = records["门诊号"].map(normalize_outpatient_no)
     records["_visit_time"] = records["时间"].map(parse_datetime)
     records["_visit_date"] = records["_visit_time"].map(lambda value: value.date() if value is not None else None)
+    # 门诊号只用来找候选明细，不能在这里按号去重。同号跨日甚至同日多条病历
+    # 都要分别参与匹配；此处只淘汰缺少门诊号或主诉的行。
     records = records[
         records["_mzh"].ne("")
         & records["主诉"].map(lambda value: not _is_blank_cell(value))
@@ -480,6 +499,8 @@ def mark_reversed_charges(rows: pd.DataFrame) -> pd.DataFrame:
         elif row["收费标志"] == "正常" and amount > 0:
             charges[key].append(index)
 
+    # 同一组原始开嘱若有两笔正常收费、一笔等额红冲，只标记第一笔正常行。
+    # 保留正常行索引，便于后续区分“从未匹配到处方”和“匹配到但被全部冲销”。
     cancelled = [index for key, count in refunds.items() for index in charges[key][:count]]
     rows.loc[cancelled, "_reversed"] = True
     unmatched = int(reversed_rows.sum()) - len(cancelled)
@@ -505,6 +526,8 @@ def prepare_prescription_data(path: Path, *, include_reversals: bool = False) ->
     prescriptions["_rx_no"] = prescriptions["处方号"].map(clean_text)
     prescriptions["_category"] = prescriptions["分类名称"].map(clean_text)
     prescriptions["_cooking_method"] = prescriptions["煎法"].map(clean_text)
+    # 煎法优先决定组方使用的加工类型，无法识别时才按收费分类推断。
+    # 此处“打粉”按饮片分组，原始煎法仍会写入 decocting_method，供后续剂型修正。
     prescriptions["_drug_process_name"] = prescriptions["_cooking_method"].map(
         DRUG_PROCESS_NAMES_BY_COOKING_METHOD
     )
@@ -516,6 +539,7 @@ def prepare_prescription_data(path: Path, *, include_reversals: bool = False) ->
     charge_values = prescriptions.get("收费时间", pd.Series(index=prescriptions.index, dtype="object"))
     order_dates = pd.to_datetime(order_values, errors="coerce")
     charge_dates = pd.to_datetime(charge_values, errors="coerce")
+    # _fee_date 用来对齐病历的就诊日。收费可能延后，所以优先用开嘱时间。
     fee_dates = order_dates.combine_first(charge_dates)
     prescriptions["_fee_date"] = fee_dates.dt.date
     prescriptions["收费标志"] = prescriptions["收费标志"].map(clean_text)
@@ -530,6 +554,8 @@ def prepare_prescription_data(path: Path, *, include_reversals: bool = False) ->
     has_herbal_drugs = prescriptions["_category"].isin(HERBAL_CATEGORIES).any()
     if "单量" not in prescriptions.columns and has_herbal_drugs:
         raise ValueError(f"{path} 中有中草药处方，但缺少用于 drug_num 的“单量”列")
+    # 必须先让正常行和负数行配对，再按调用方需要去掉负数行。
+    # 默认返回的正常行仍可能带 _reversed=True；要取实收药品须调用 active_prescription_rows。
     prescriptions = mark_reversed_charges(prescriptions)
     if not include_reversals:
         prescriptions = prescriptions[prescriptions["收费标志"].eq("正常")]
@@ -556,6 +582,8 @@ def select_prescriptions_for_record(
         # 只有一个处方日期但与病历日期不一致时，不把它误配给本次病历。
         return pd.DataFrame()
 
+    # 病历缺日期时，只有一个已知收费日期才可选取该日明细；多日则放弃匹配。
+    # 候选行全部缺日期时才退回只按门诊号匹配，不把无日期行掺入已确定的就诊日。
     if record_date is None and dated["_fee_date"].nunique() > 1:
         return pd.DataFrame()
     if not dated.empty:
@@ -581,6 +609,8 @@ def build_drug_entry(row: pd.Series) -> dict[str, Any]:
     drug_num = normalize_number(row.get(drug_num_column))
     unit = clean_text(row.get("单位"))
     process = clean_text(row.get("_drug_process_name")) or DRUG_PROCESS_NAMES.get(category)
+    # 例如单量 2 片、规格 2.5g/片，输出的是每剂 5g，不再乘整方剂数。
+    # 区间、多种克数或缺少规格时保留原量和单位。配方颗粒按当量值换算另由处方更新脚本处理。
     if category in HERBAL_CATEGORIES and process in {"饮片", "颗粒"} and unit.lower() not in {"", "g", "克"}:
         grams = herbal_dose_grams(clean_text(row.get("规格")), drug_num)
         if grams is not None:
@@ -602,6 +632,8 @@ def aggregate_prescriptions(rows: pd.DataFrame, treatment_plan: Any) -> list[dic
 
     frame = rows.copy()
 
+    # 同一处方号可能包含不同加工类型，需拆成多个 ps 元素；缺号行各用独立临时键，
+    # 避免将同次就诊中所有缺号明细拼成一张处方。临时键不会当作来源处方号输出。
     frame["_group_rx_no"] = frame.apply(
         lambda row: row["_rx_no"] or f"__row_{row.name}", axis=1
     )
@@ -609,6 +641,7 @@ def aggregate_prescriptions(rows: pd.DataFrame, treatment_plan: Any) -> list[dic
     for (rx_no, drug_process_name), group in frame.groupby(
         ["_group_rx_no", "_drug_process_name"], sort=False, dropna=False
     ):
+        # 一行对应一个药品，整方剂数、频次和用法会在多行重复，分别取首个非空值而非累加。
         dose_count = _first_value(group, "剂数")
         frequency = _first_value(group, "频次")
         usage = _first_value(group, "用法")
@@ -632,6 +665,7 @@ def aggregate_prescriptions(rows: pd.DataFrame, treatment_plan: Any) -> list[dic
             )
         )
         flatten_prescription(result[-1])
+    # 缺号时补的是当前病历内从 0 开始的可用编号，不能据此认定原收费表存在同号处方。
     assign_prescription_order_ids(result)
     return result
 
@@ -645,7 +679,8 @@ def build_record(
 ) -> dict[str, Any]:
     visit_time = datetime_text(row.get("时间"))
     complaint = clean_text(row.get("主诉"))
-    # 西区体格检查和辅助检查数据需要合并到现病史中，作为原始病历最终的现病史
+    # 重建时把两项检查按标签并入现病史，同时保留独立的 admin_*_describe 字段。
+    # 单独回填检查描述时不会重新拼接 new_medical_history。
     history_parts = []
     for label, column in (("现病史", "现病史"), ("体格检查", "体格检查"), ("辅助检查", "辅助检查")):
         value = clean_text(row.get(column))
@@ -654,6 +689,8 @@ def build_record(
 
     treatment_plan = clean_text(row.get("治疗计划及建议"))
     diagnoses = classify_diagnosis_by_rule(row.get("初步诊断"))
+    # 证件号、初复诊和结账时间取自已匹配的收费行。就诊信息即使在全部红冲时仍可用，
+    # 只有组装 ps 时才剔除已冲销的药品。
     is_first = _first_value(prescription_rows, "初复诊")
     old_medical_history = clean_text(row.get("既往史"))
     allergic_history = clean_text(row.get("过敏史"))
@@ -723,6 +760,8 @@ def assign_date_prefixed_order_sns(records: list[dict[str, Any]]) -> int:
             raise ValueError(f"无法根据完整门诊号和就诊时间生成 order_sn: {record.get('order_sn')}")
         candidates.append(f"{visit_time:%Y%m%d}{outpatient_no}")
 
+    # 病历级 order_sn 与 ps 内的处方号无关。同日同号首次使用原组合，后续从 02 起追加序号。
+    # 先预留本批只出现一次的组合，避免生成的序号占用另一条病历本来就有的完整门诊号。
     candidate_counts = Counter(candidates)
     reserved_unique = {candidate for candidate, count in candidate_counts.items() if count == 1}
     changed = 0
@@ -783,6 +822,8 @@ def process_doctor(
     if fallback_count:
         print(f"  草药类煎法为空或未识别、按分类名称回退: {fallback_count} 条")
 
+    # 每位医生只分组一次，逐条病历再按日期筛选。没有候选就诊的病历不输出；
+    # 能匹配但整次就诊已红冲时保留病历，输出 ps=[]。
     prescriptions_by_mzh = {mzh: group for mzh, group in prescriptions.groupby("_mzh", sort=False)}
     output_records = []
     unmatched = 0
@@ -833,6 +874,8 @@ def get_base_order_no(order_sn: Any, visit_time: Any, source_order_nos: set[str]
     if parsed_visit_time is None:
         return ""
 
+    # 新格式为日期前缀 + 完整门诊号 + 可选的同日序号。门诊号本身也以数字结尾，
+    # 先查完整值，必要时再从源表选择最长匹配的前缀，不能固定截掉末两位。
     date_prefix = f"{parsed_visit_time:%Y%m%d}"
     if normalized_order_no.startswith(date_prefix):
         outpatient_no = normalized_order_no[len(date_prefix) :]
@@ -848,6 +891,7 @@ def get_base_order_no(order_sn: Any, visit_time: Any, source_order_nos: set[str]
         if candidates:
             return max(candidates, key=len)
 
+    # 兼容旧文件的“门诊号_日期[_序号]”；还原值仍须存在于源表。
     date_suffix = f"_{parsed_visit_time:%Y%m%d}"
     candidate = re.sub(rf"{re.escape(date_suffix)}(?:_\d{{2,}})?$", "", normalized_order_no)
     return candidate if candidate in source_order_nos else ""
@@ -871,6 +915,8 @@ def build_examination_descriptions_index(
             dates_by_mzh[mzh].add(fee_date)
             card_by_mzh_and_date[(mzh, fee_date)] = normalize_patient_idcard(_first_value(date_rows, "证件号"))
 
+    # 证件号来自收费表，检查内容来自病历表。相同就诊键下用集合去重：
+    # 重复导出的同一对检查结果可以回填，内容不同则保留全部候选供写回前检查。
     examinations_by_visit: dict[tuple[str, str, str, str], set[tuple[str, str]]] = defaultdict(set)
 
     for _, record in records.iterrows():
@@ -944,6 +990,7 @@ def _atomic_replace_files(file_plans: list[tuple[Path, bytes, bytes]]) -> None:
             os.chmod(temporary_path, modes[path])
             temporary_paths[path] = temporary_path
 
+        # 生成临时文件期间其他任务可能已更新病历，提交第一份文件前再校验整批原文。
         for path, original_bytes, _ in file_plans:
             if path.read_bytes() != original_bytes:
                 raise RuntimeError(f"{path} 在提交前发生变化，已取消更新")
@@ -952,6 +999,7 @@ def _atomic_replace_files(file_plans: list[tuple[Path, bytes, bytes]]) -> None:
             os.replace(temporary_paths.pop(path), path)
             replaced_paths.append((path, original_bytes, modes[path]))
     except Exception:
+        # os.replace 只保证单个文件的原子替换；跨文件失败时按本次提交的逆序恢复。
         for path, original_bytes, mode in reversed(replaced_paths):
             with tempfile.NamedTemporaryFile(
                 "wb",
@@ -1026,6 +1074,8 @@ def update_processed_examination_descriptions(
                 normalize_patient_name(record.get("patient_name")),
                 normalize_patient_idcard(record.get("patient_idcard")),
             )
+            # 回填要求四项齐全且完全匹配，不按相似姓名或同日门诊号放宽条件。
+            # 未命中保留原行；多种候选则记录冲突，等所有医生检查完再统一取消写回。
             examination_values = examinations_by_visit.get(key) if all(key) else None
             if not examination_values:
                 doctor_unmatched += 1
@@ -1038,6 +1088,8 @@ def update_processed_examination_descriptions(
 
             doctor_matched += 1
             desired_face_value, desired_report_value = next(iter(examination_values))
+            # 同步的是源表当前值，包括空字符串。只允许两个检查字段发生值变化；
+            # 命中行会重新序列化 JSON，因此这里比较字段内容，而不是文本排版。
             original_other_fields = {
                 field: value
                 for field, value in record.items()
@@ -1151,6 +1203,7 @@ def main() -> list[Path]:
         raise SystemExit(f"在 {args.data_dir} 下没有找到“医生名 病历.xlsx”与“医生名.xlsx”配对文件")
 
     print(f"***doctors {doctors}, output_dir {args.output_dir}")
+    # 所选医生共享同一分配器；预加载范围是本次选中的医生输出文件，并非全库患者。
     patient_id_allocator = PatientIdAllocator(
         args.output_dir,
         [(name, DOCTOR_ID_BY_NAME.get(name)) for name, _, _ in doctors],
@@ -1168,6 +1221,7 @@ def main() -> list[Path]:
         for name, record_path, prescription_path in doctors
     ]
     if len(output_paths) > 1:
+        # 单个文件内部已经处理同日重号；批量重建还要检查本次输出文件之间的编号冲突。
         from medical.data_utils.raw_data_clear import reprocess_xiqu_order_sn as reprocess
 
         plans = reprocess.build_file_plans(output_paths, args.data_dir)

@@ -24,19 +24,163 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
+from medical.data_utils.prescription_output import assign_prescription_order_ids
 from medical.data_utils.raw_data_clear.clear_zongyuan_records import (
-    FEE_CATEGORIES,
-    ID_CANDIDATES,
-    aggregate_prescriptions,
     clean_cell,
     normalize_id,
-    read_excel_all_sheets,
+    prescription_usage_methods,
 )
+
+
+ID_CANDIDATES = ("就诊ID", "门诊号", "病历ID")
+FEE_CATEGORIES = ("中药费", "中成药费", "西药费")
+
+
+def read_excel_all_sheets(path: Path) -> pd.DataFrame:
+    """读取 Excel 中所有非空 sheet，并合并为一个 DataFrame。"""
+    if not path.exists():
+        raise FileNotFoundError(f"Excel 文件不存在: {path}")
+
+    sheets = pd.read_excel(path, sheet_name=None)
+    frames = []
+    for sheet_name, frame in sheets.items():
+        if frame.empty:
+            continue
+        frame = frame.dropna(how="all").copy()
+        if frame.empty:
+            continue
+        frame["来源Sheet"] = sheet_name
+        frames.append(frame)
+
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
+def build_drug_item(row: pd.Series) -> OrderedDict[str, Any]:
+    """把收费明细中的一行转换为一个 drug 条目。"""
+    return OrderedDict(
+        drug_name=clean_cell(row.get("医院项目名称")) or clean_cell(row.get("医保项目名称")),
+        dose=clean_cell(row.get("单量")),
+        unit=clean_cell(row.get("计价单位")),
+        decoction_name="",
+    )
+
+
+def build_prescription_item(
+    fee_category: str,
+    rows: list[pd.Series],
+) -> OrderedDict[str, Any]:
+    """把同一费用类别下的一组行转换为一个完整处方。"""
+    # 只把明确标为“否”的明细写入 drugs；处方号和用法仍从原分组读取。
+    drugs = [build_drug_item(row) for row in rows if clean_cell(row.get("退费标识")) == "否"]
+    prescription_order_id = clean_cell(rows[0].get("处方号")) if rows else ""
+    usage_type, decocting_method = prescription_usage_methods(rows)
+    return OrderedDict(
+        prescription_order_id=prescription_order_id,
+        usage_type=usage_type,
+        decocting_method=decocting_method,
+        drug_process_name="饮片" if fee_category == "中药费" else fee_category,
+        doctor_advice="",
+        drugs=drugs,
+        prescription_detail_count=len(drugs),
+        prescription_summary=build_prescription_summary(drugs),
+    )
+
+
+def build_prescription_summary(drugs: list[dict[str, Any]]) -> str:
+    """生成便于人工查看的处方摘要。"""
+    pieces = []
+    for drug in drugs:
+        name = drug.get("drug_name")
+        if not name:
+            continue
+        dose = drug.get("dose") or ""
+        unit = drug.get("unit") or ""
+        if dose:
+            pieces.append(f"{name} {dose}{unit}")
+        else:
+            pieces.append(f"{name}")
+    return "；".join(pieces)
+
+
+def get_medical_code_prefix(item: dict[str, Any]) -> str:
+    """获取医保编码首字母，用于中药费再次聚合。"""
+    code = clean_cell(item.get("医保项目编码"))
+    if not code:
+        return "未知编码"
+    return code[0].upper()
+
+
+def aggregate_prescriptions(
+    prescription_df: pd.DataFrame,
+    fee_categories: set[str],
+) -> dict[str, dict[str, Any]]:
+    """按问诊单ID聚合处方明细。
+
+    规则：
+    1. 先经过问诊单ID筛选；
+    2. 再只保留 中药费/中成药费/西药费；
+    3. 同一个问诊单ID下，不同费用类别表示不同处方；
+    4. 中药费按医保项目编码首字母再次拆分处方。
+    """
+    if prescription_df.empty:
+        return {}
+
+    filtered_df = prescription_df.copy()
+
+    if fee_categories:
+        filtered_df = filtered_df[
+            filtered_df["费用类别"].map(clean_cell).isin(fee_categories)
+        ].copy()
+
+    prescription_map: dict[str, dict[str, Any]] = {}
+# 同日条件已用于筛选，这里只按问诊单 ID 汇总；日期和处方号都不是旧版分组键。
+
+    for inquiry_id, group in filtered_df.groupby("问诊单ID", sort=False, dropna=False):
+        inquiry_id = clean_cell(inquiry_id)
+        if not inquiry_id:
+            continue
+
+        prescriptions = []
+
+        for fee_category, category_group in group.groupby("费用类别", sort=False):
+            fee_category = clean_cell(fee_category)
+            rows = [row for _, row in category_group.iterrows()]
+
+            if fee_category == "中药费":
+                herb_groups: dict[str, list[pd.Series]] = OrderedDict()
+
+                # 缺医保编码的中药统一进入“未知编码”组，不按药名逐味拆方。
+                for row in rows:
+                    prefix = get_medical_code_prefix(
+                        {"医保项目编码": row.get("医保项目编码")}
+                    )
+                    herb_groups.setdefault(prefix, []).append(row)
+
+                for prefix, prefix_rows in herb_groups.items():
+                    prescriptions.append(build_prescription_item(fee_category, prefix_rows))
+            else:
+                prescriptions.append(build_prescription_item(fee_category, rows))
+# 只在本条病历内补齐处方编号，生成的本地编号不代表收费表中的真实处方号。
+
+        assign_prescription_order_ids(prescriptions)
+        prescription_map[inquiry_id] = {
+            "prescriptions": prescriptions,
+            "categories": list(
+                OrderedDict.fromkeys(
+                    clean_cell(v) for v in group["费用类别"].tolist() if clean_cell(v)
+                )
+            ),
+        }
+
+    return prescription_map
 
 
 def read_records(path: Path) -> list[dict[str, Any]]:

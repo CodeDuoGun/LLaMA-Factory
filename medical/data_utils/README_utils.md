@@ -421,7 +421,7 @@ PYTHONPATH=. python medical/data_utils/update_labeled_treatment_principle.py \
 | 文件 | 作用 |
 |---|---|
 | `raw_data_clear/clear_xiqu_chaoguojun_record.py` | 清洗西区巢国俊病历，并合并处方 Excel |
-| `raw_data_clear/clear_zongyuan_records.py` | 清洗总院病历并合并收费/处方数据，可选 LLM 辅助 |
+| `raw_data_clear/clear_zongyuan_records.py` | 用二期总院最新收费表按就诊 ID、患者、就诊日与结算日重新关联已有 JSONL。指定 `--doctorname` 或 `--all-doctors`，默认预演；`--apply` 备份后仅更新 ps。复核报告位于 outputs/zongyuan_review 下。 |
 | `raw_data_clear/rebuild_internal_prescriptions.py` | 仅根据收费表重建内服处方，保留其他病历字段并排除退费项 |
 | `raw_data_clear/clear_postasr_to_traindata.py` | 将后处理 ASR 对话清洗为训练数据 |
 | `raw_data_clear/invalid_clear_multichat_asr.py` | 早期多轮 ASR 数据专用脚本，使用前需检查脚本内数据路径和常量 |

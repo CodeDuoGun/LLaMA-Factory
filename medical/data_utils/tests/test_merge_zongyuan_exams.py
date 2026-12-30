@@ -25,15 +25,12 @@ from medical.data_utils.tests.snapshot_db import read_snapshots, snapshot_engine
 from medical.data_utils.zongyuan_history import merge_exams
 
 
-def test_cleaners_merge_once():
+def test_cleaner_merges_once():
     record = pd.Series({"正文": "现病史：原文\n体格检查：检查甲\n辅助检查：检查乙\n初步诊断：其他"})
-    for result in (
-        cleaner.build_output_record(record, {}),
-        cleaner.build_phase2_output_record(record, pd.DataFrame(), "刘根尚"),
-    ):
-        assert result["new_medical_history"] == "原文\n体格检查：检查甲\n辅助检查：检查乙"
-        assert result["admin_face_describe"] == result["admin_report_describe"] == ""
-        assert not merge_exams(result)
+    result = cleaner.build_phase2_output_record(record, pd.DataFrame(), "刘根尚")
+    assert result["new_medical_history"] == "原文\n体格检查：检查甲\n辅助检查：检查乙"
+    assert result["admin_face_describe"] == result["admin_report_describe"] == ""
+    assert not merge_exams(result)
 
 
 @pytest.mark.parametrize(
@@ -47,13 +44,10 @@ def test_cleaners_merge_once():
 )
 def test_exam_columns_are_independent_of_history(body, face, report, history):
     record = pd.Series({"正文": body, "体格检查": face, "辅助检查": report})
-    for result in (
-        cleaner.build_output_record(record, {}),
-        cleaner.build_phase2_output_record(record, pd.DataFrame(), "刘根尚"),
-    ):
-        assert result["new_medical_history"] == history
-        assert result["admin_face_describe"] == (face or "")
-        assert result["admin_report_describe"] == (report or "")
+    result = cleaner.build_phase2_output_record(record, pd.DataFrame(), "刘根尚")
+    assert result["new_medical_history"] == history
+    assert result["admin_face_describe"] == (face or "")
+    assert result["admin_report_describe"] == (report or "")
 
 
 def test_empty_history_and_duplicate_labels():

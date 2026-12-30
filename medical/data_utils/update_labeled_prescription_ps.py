@@ -59,6 +59,10 @@ from medical.data_utils.prescription_output import assign_prescription_order_ids
 from medical.data_utils.raw_data_clear import clear_xiqu_records as xiqu
 
 
+# 从 main 看两条处理路径：
+# 1. 单文件：process_prescription_file 清洗输入文件中的 ps，输出后可用 --yes 同步到标注表。
+# 2. 目录：以标注文件为白名单，build_update_plan 按医生选取处方来源；写库成功后再更新标注文件。
+# 两条路径都可以只检查重复组，只有 --merge-duplicates 才会把合并结果写入内存中的 ps。
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LABELED_DIR = Path("/Users/tangxueduo/Projects/tcm-disease-gateway/data/labeled_records")
 DEFAULT_RAW_DIR = PROJECT_ROOT / "medical/data/202301_online"
@@ -105,6 +109,8 @@ EQUIVALENT_HERBAL_METHODS = {"代煎", "自煎", "水冲服", "机械煎药"}
 COUNTED_TYPES = {"中成药", "西药", "保健品"}
 
 
+# 标注文件、原始病历和标注表共用 (doctor_id, order_sn) 定位一条病历。
+# prescription_order_id 只用于区分病历内的处方；不能拿它替代病历订单号。
 RecordKey = tuple[str, str]
 
 
@@ -211,6 +217,7 @@ def load_labeled_records(root: Path, doctor_ids: set[str] | None = None) -> dict
             key = _record_key(record, path=path, position=line_number)
             if doctor_ids is not None and key[0] not in doctor_ids:
                 continue
+            # 不按文件遍历顺序覆盖同键标注：更新计划必须能反查到唯一的标注文件和原始行。
             if key in records:
                 previous = records[key]
                 raise ValueError(
@@ -242,7 +249,7 @@ def load_raw_prescriptions(root: Path, target_keys: set[RecordKey]) -> dict[Reco
             try:
                 key = _record_key(record, path=path, position=record_number)
             except ValueError:
-                # Ignore unrelated malformed rows; only requested keys need to be matched.
+                # 原始目录可能混有无关数据。缺键行无法参与匹配，扫描结束后统一检查目标键是否齐全。
                 continue
             if key not in target_keys:
                 continue
@@ -276,6 +283,8 @@ def _granule_factors() -> dict[str, Decimal]:
     return load_granule_factors(PROJECT_ROOT / "medical/data/西区颗粒换算_20261223.xlsx")
 
 
+# 同一医生的收费表只需解析一次。核销要保留带 _reversed 标记的正常收费行；
+# 颗粒换算和计数药品核对则只取仍然有效的明细，不能再使用已被冲销的单量或数量。
 @lru_cache(maxsize=1)
 def _west_source(path: Path):
     return xiqu.prepare_prescription_data(path)
@@ -309,6 +318,7 @@ def convert_granule_doses(
         return
     doctor = DOCTORS_MAPPING.get(int(doctor_id))
     source = _granule_source(xiqu.DEFAULT_DATA_DIR / f"{doctor}.xlsx")
+    # 清洗后的 order_sn 可能带日期前缀和同日序号。先还原门诊号，再按就诊日排除其他日期的同号处方。
     order = xiqu.get_base_order_no(order_sn, visit_time, source.keys())
     visit = xiqu.parse_datetime(visit_time)
     rows = xiqu.select_prescriptions_for_record(
@@ -317,6 +327,7 @@ def convert_granule_doses(
     context = f"order_sn={order_sn}, 处方号={rx_no}"
     if rows.empty:
         raise ValueError(f"{context} 未找到对应西区处方")
+    # 用原收费单量乘以药品当量后向下取整；处方或单量有歧义时停止，避免猜测每剂克数。
     convert_granules(targets, rows, _granule_factors(), _text(rx_no), context)
     prescription["drug_process_name"] = "饮片"
     # 原始名称用于查当量，完成换算后才对这些药品做主药名映射。
@@ -408,6 +419,7 @@ def _active_entries(rows: list[dict], kind: str, name: str, keys: list[tuple]) -
         else:
             raise ValueError("收费标志与数量正负不符")
         details[key].add(tuple(xiqu.clean_text(row.get(k)) for k in ("规格", "剂量", "用法", "频次")))
+    # 同药同量也可能开具多次，必须核对各组合出现的次数。集合去重会把正常重开的那笔一起抵掉。
     if charges != Counter(keys) or not reversals <= charges or charges == reversals:
         raise ValueError("西区收费明细与标注不一致、红冲无法配对或无有效数量")
     active = []
@@ -424,6 +436,7 @@ def _active_entries(rows: list[dict], kind: str, name: str, keys: list[tuple]) -
 
 def _counted_dose_fields(group: list[dict]) -> dict:
     """只累计独立单药处方的明确总剂数，保留每次几片等服药说明。"""
+    # 多药处方的用量说明属于整张方，不能因其中一种药重复就把其他药的服用剂数一并翻倍。
     if any(len(p["drugs"]) != 1 for p in group):
         if len({tuple(_text(p.get(k)) for k in ("use_limit", "usage_desc", "dosage")) for p in group}) > 1:
             raise ValueError("多药处方的用量说明不同")
@@ -456,6 +469,7 @@ def _combine_counted(
     ]
     if any(not unit or amount <= 0 for _, unit, amount in keys):
         raise ValueError("单位缺失或开具数量非正")
+    # 非西区传入 None，不做西区收费核对；西区传入空列表则表示查不到依据，不能直接相加。
     active = list(range(len(keys)))
     if rows is not None:
         active = _active_entries(rows, group[0]["drug_process_name"], _text(drugs[0]["drug_name"]), keys)
@@ -470,6 +484,7 @@ def _combine_counted(
     effective = [group[i] for i in active]
     _check_instructions(effective)
     fields = _counted_dose_fields(effective)
+    # 计数类 drug_num 是开具总量（如盒数），草药的 drug_num 则是每剂用量，两者的累加对象不同。
     total = sum(keys[i][2] for i in active)
     if isinstance(drugs[first]["drug_num"], str):
         number = format(total.normalize(), "f")
@@ -511,6 +526,7 @@ def process_zongyuan_duplicate_prescriptions(
         group = [prescriptions[i] for i in indices]
         numbers = [p.get("prescription_order_id") for p in group]
         try:
+            # 总院允许同一频次有不同的文字表述。剂数必须可核实，合并后沿用首张的用量说明模板。
             fields = _total_dose_fields(group, require_same_template=False)
         except ValueError as exc:
             logger.warning(f"order_sn={order_sn} 总院处方号={numbers} 保留原处方：{exc}")
@@ -570,6 +586,8 @@ def process_duplicate_prescriptions(
             stats["合并组"] += 1
         else:
             logger.info(f"order_sn={order_sn} 处方号={numbers} 可合并（仅检查，未合并）：{fields}")
+    # 同名药可能分布于多张多药处方。先记录原始 (处方下标, 药品下标)，待所有组处理完再删除，
+    # 以免提前删除某味药造成后续下标错位；只有删空的处方才随之移除。
     rows = _counted_rows(west_doctor, order_sn, visit_time) if repeated and west_doctor else None
     drop = defaultdict(set)
     for (kind, name), locations in repeated.items():
@@ -671,6 +689,7 @@ def format_labeled_prescriptions(
     if not isinstance(ps, list):
         raise ValueError(f"order_sn={order_sn} 标注 ps 必须是数组，不能缺失或为 null")
     west_doctor = DOCTORS_MAPPING[int(doctor_id)] if _text(doctor_id) in WEST_DOCTOR_IDS else _text(doctor_name)
+    # 显式问诊方式优先；只有旧记录缺少该字段时才按 ZX 前缀判断，未知的非空值会报错。
     if is_online_inquiry(inquiry_method, order_sn):
         # 线上一个处方订单可含不同子处方，只统一结构，不套用线下收费表核销和同方合并。
         online_ps = format_ps(ps, order_sn=order_sn)
@@ -680,6 +699,8 @@ def format_labeled_prescriptions(
         )
         return online_ps
     west = west_doctor in WEST_DOCTORS
+    # 核销依赖原药名、用量和处方号，必须在格式化、颗粒换算及合并前完成。
+    # original_ps 是文件回填前的预览基准；before_reversal 则可能已回填处方号和普通单位克数。
     before_reversal = ps
     if west:
         ps = _filter_west_reversals(
@@ -698,8 +719,9 @@ def format_labeled_prescriptions(
                 stats[process] += 1
             prescription["drug_process_name"] = process
     if stats is not None:
+        # 核销后、合并前，前后药品仍能按位置一一对齐；合并后再比较会漏计被并入首方的明细。
         _count_conversions(ps, result, stats)
-    # 处理西区处方重复数据和总院处方重复数据
+    # 指定总院医生只处理草药整方；其余医生走通用规则，西区还会核对同名计数药的收费明细。
     if _text(doctor_id) in ZONGYUAN_MERGE_IDS or _text(doctor_name) in ZONGYUAN_MERGE_DOCTORS:
         final_ps = process_zongyuan_duplicate_prescriptions(
             result, order_sn=order_sn, merge=merge_duplicates, stats=stats
@@ -778,6 +800,8 @@ def format_handwritten_prescriptions(
         items = cleaned.get("prescription_items")
         if items is not None and not isinstance(items, dict):
             raise ValueError(f"order_sn={order_sn} 第 {index} 张处方 prescription_items 必须是对象")
+        # 同时存在两份明细时，以嵌套标注为准（包括明确标注为空列表）。
+        # 两处都没有 drugs 键时才尝试用旧摘要恢复药名，不从摘要推断剂量。
         items = cleaned["prescription_items"] = items or {}
         if "drugs" in cleaned:
             items.setdefault("drugs", cleaned.pop("drugs"))
@@ -786,6 +810,7 @@ def format_handwritten_prescriptions(
         if not isinstance(drugs, list) or any(not isinstance(drug, dict) for drug in drugs):
             raise ValueError(f"order_sn={order_sn} 第 {index} 张处方 drugs 必须是对象数组")
         flatten_prescription(cleaned)
+        # 先清理医嘱、规范特殊药名和拆分复方，再映射或导出，保证清单使用拆分后的单味药名。
         clean_doctor_advice(cleaned)
         normalize_special_drugs(cleaned)
         expand_handwritten_drugs(cleaned, order_sn=order_sn)
@@ -808,6 +833,7 @@ def get_labeled_prescription_processor(
     """按医生 ID 或姓名选择标注 ps 处理函数；返回 None 表示使用原始病历."""
     doctor_id = _text(doctor_id)
     doctor_name = _text(doctor_name)
+    # 手写医生也是二期医生，必须先匹配专用流程，不能让通用格式化分支提前接管。
     if doctor_id in HANDWRITTEN_DOCTOR_IDS or doctor_name in HANDWRITTEN_DOCTOR_NAMES:
         return format_handwritten_prescriptions
     if doctor_id in PHASE2_DOCTOR_IDS or doctor_name in PHASE2_DOCTOR_NAMES | ZONGYUAN_MERGE_DOCTORS:
@@ -894,6 +920,7 @@ def _preflight_database_rows(
     update_list = list(updates)
     expected = {item.key for item in update_list}
     found: dict[RecordKey, dict[str, Any]] = {}
+    # 查询按订单号批量取候选行，随后用医生和订单的组合键核验，防止同号的其他医生被误更新。
     for batch in _chunks(update_list, batch_size):
         order_sns = [item.order_sn for item in batch]
         rows = manager.select(
@@ -927,6 +954,7 @@ def update_database(
     table = _preflight_database_rows(manager, table_name, updates, batch_size)
     attempted = 0
     changed = 0
+    # batch_size 只拆分工作量，不按批提交。所有 UPDATE 使用同一事务，任一行未唯一命中即回滚。
     with manager.connection(transactional=True) as connection:
         for batch in _chunks(updates, batch_size):
             for item in batch:
@@ -979,6 +1007,7 @@ def update_labeled_files(updates: list[PrescriptionUpdate]) -> tuple[int, int]:
                             raise ValueError(f"{path} 第 {line_number} 行必须是 JSON 对象")
 
                         key = _record_key(record, path=path, position=line_number)
+                        # 未入选的行原样保留；空列表是有效的清洗结果（例如整次就诊全部红冲），也要写回。
                         ps = path_updates.get(key)
                         if ps is None:
                             target.write(line)
@@ -990,6 +1019,7 @@ def update_labeled_files(updates: list[PrescriptionUpdate]) -> tuple[int, int]:
                         seen_keys.add(key)
                         updated_records += 1
 
+            # 重新按键核对，不依赖制定计划时的行号。漏掉目标记录时丢弃本文件的临时结果。
             missing = set(path_updates) - seen_keys
             if missing:
                 preview = ", ".join(f"{doctor_id}/{order_sn}" for doctor_id, order_sn in sorted(missing)[:20])
@@ -1042,6 +1072,8 @@ def process_prescription_file(
     folder = input_path.parent.name.split("_", 2)
     snapshot = None
     original_ps_by_line = {}
+    # 只有指定二期非手写医生的 doctor_<ID>_<姓名> 目录下的 JSONL 才从院区原表回填。
+    # 这里先在内存中换算普通单位并补齐处方号，后续核销和颗粒换算使用回填后的记录。
     if (
         input_path.suffix.lower() == ".jsonl" and len(folder) == 3 and folder[0] == "doctor"
         and folder[2] in PHASE2_DOCTOR_NAMES - HANDWRITTEN_DOCTOR_NAMES
@@ -1071,6 +1103,8 @@ def process_prescription_file(
         for position, record in source:
             total += 1
             if doctor_ids is None or _text(record.get("doctor_id")) in doctor_ids:
+                # 文件模式不查原始 JSON 目录。没有专用处理器的医生也直接处理输入行的 ps；
+                # 未选中的医生仍随原记录输出，因此筛选限制的是修改范围，不是输出范围。
                 processor = get_labeled_prescription_processor(
                     record.get("doctor_id"), record.get("doctor_name", "")
                 ) or format_labeled_prescriptions
@@ -1094,6 +1128,8 @@ def process_prescription_file(
             yield record
 
     if dry_run:
+        # 消费生成器才能执行逐条校验和统计。预览不替换病历文件，但仍可能导出手写药名清单；
+        # 上面的药名映射也可能将未匹配项记入本地文件。
         for _ in records():
             pass
         _export_handwritten_drugs(exports)
@@ -1116,6 +1152,7 @@ def process_prescription_file(
                 target.write("\n")
             if as_json:
                 target.write("]\n")
+        # 只有做过源表回填且原地覆盖时，才用最初读取的字节检查并发改动并备份原文件。
         if snapshot is not None and input_path.resolve() == output_path.resolve():
             if input_path.read_bytes() != snapshot:
                 raise RuntimeError(f"{input_path} 已被其他程序修改，取消写入")
@@ -1211,6 +1248,7 @@ def main() -> None:
   --labeled-dir medical/labeled_data \
   --raw-dir medical/data/二期online \
   --doctor-id 953 \
+  --merge-duplicates \
   --dry-run
 
 #  重新update 标注表中的ps字段
@@ -1218,12 +1256,14 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   --input-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
   --output-file medical/labeled_data/doctor_181_史大卓/medical_records_labeled.jsonl \
   --doctor-id 181 \
+  --merge-duplicates \
   --yes
 
 PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
   --input-file medical/labeled_data/doctor_168_张宗岐/medical_records_labeled.jsonl \
   --output-file medical/labeled_data/doctor_168_张宗岐/medical_records_labeled.jsonl\
   --doctor-id 168 \
+  --merge-duplicates \
   --yes
   --dry-run
   
@@ -1258,6 +1298,7 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
         _print_prescription_stats(stats)
         if "新增处方号" in stats:
             print(f"新增处方号：{stats['新增处方号']}，参与本地编号：{stats['本地编号处方']}")
+        # 文件模式的 --yes 只决定是否继续写库。此时输出文件已生成，数据库失败不会撤销该文件。
         if args.yes and not args.dry_run:
             updates = load_file_updates(args.output_file, doctor_ids)
             manager = DBManager()
@@ -1271,6 +1312,7 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
         raise SystemExit("默认不直接写库；预览请加 --dry-run，确认写入请加 --yes")
 
     labeled_records = load_labeled_records(args.labeled_dir, doctor_ids)
+    # 目录模式只为没有标注处理器的医生查原始 JSON；全是二期标注时不要求原始目录存在。
     raw_keys = {
         key
         for key, labeled in labeled_records.items()
@@ -1292,6 +1334,7 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
     manager = DBManager()
     try:
         if args.dry_run:
+            # 目录预览也要连接标注库验证计划中的键，但不执行 UPDATE，也不替换标注 JSONL。
             table = _preflight_database_rows(manager, args.table_name, updates, args.batch_size)
             print(f"数据库预检通过：{table.name}")
             return
@@ -1305,6 +1348,7 @@ PYTHONPATH=. python medical/data_utils/update_labeled_prescription_ps.py \
     finally:
         manager.close()
 
+    # 目录模式先提交数据库，再逐个原子替换本地文件。两者不共用事务，文件失败时需另行核对同步状态。
     updated_files, updated_records = update_labeled_files(updates)
     print(f"写入完成：尝试 {attempted} 条，数据库实际变更 {changed} 条；仅更新 ps 字段")
     print(f"本地文件更新完成：{updated_files} 个文件，{updated_records} 条记录")
